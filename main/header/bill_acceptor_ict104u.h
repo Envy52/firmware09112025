@@ -1,0 +1,39 @@
+/*
+ * bill_acceptor_ict104u.h
+ *
+ *  Created on: 23 июн. 2025 г.
+ *      Author: hp
+ */
+
+#ifndef MAIN_HEADER_BILL_ACCEPTOR_ICT104U_H_
+#define MAIN_HEADER_BILL_ACCEPTOR_ICT104U_H_
+
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+struct BanknoteCounts {
+    int count_1000;
+    int count_2000;
+    int count_5000;
+    int count_10000;
+    int count_20000;
+    int count_50000;
+    int count_100000;
+    int count_200000;
+};
+
+
+void bill_acceptor_task(void *pvParameters);
+void init_uart_ict_protocol(void);
+int get_ict104u_total_bills(void);
+void get_ict104u_banknote_details(struct BanknoteCounts *details);
+void reset_ict104u_banknote_counts(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif 
+
