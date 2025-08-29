@@ -7,9 +7,69 @@
 #include "freertos/timers.h"
 #include "esp_timer.h"
 #include "control_unit.h"
+#include "freertos/semphr.h"
+#include "header/mqtt_manager.h"
 #define LCD_LINE_LENGTH 20
 #define OZON_TIMER_DURATION 10
 #define INACTIVITY_TIMEOUT_MS 180000
+
+
+// --- Пользовательские символы для индикатора Wi-Fi ---
+
+// Адреса в CGRAM (память символов)
+#define WIFI_SYMBOL_LEVEL_1 0
+#define WIFI_SYMBOL_LEVEL_2 1
+#define WIFI_SYMBOL_LEVEL_3 2
+#define WIFI_SYMBOL_NO_CONN 3
+
+// Символ: Wi-Fi, слабый сигнал (1 палочка)
+const uint8_t wifi_level_1[8] = {
+    0b00000,
+    0b00000,
+    0b00000,
+    0b00000,
+    0b00000,
+    0b00000,
+    0b00100,
+    0b00000
+};
+
+// Символ: Wi-Fi, средний сигнал (2 палочки)
+const uint8_t wifi_level_2[8] = {
+    0b00000,
+    0b00000,
+    0b00000,
+    0b00000,
+    0b01110,
+    0b00100,
+    0b00100,
+    0b00000
+};
+
+// Символ: Wi-Fi, сильный сигнал (3 палочки)
+const uint8_t wifi_level_3[8] = {
+    0b11111,
+    0b01110,
+    0b01110,
+    0b00100,
+    0b01110,
+    0b00100,
+    0b00100,
+    0b00000
+};
+// Символ: Нет Wi-Fi (перечеркнутый) - можно создать свой вариант
+const uint8_t wifi_no_connection[8] = {
+    0b10001,
+    0b01010,
+    0b00100,
+    0b01010,
+    0b10001,
+    0b00000,
+    0b00000,
+    0b00000
+};
+
+static SemaphoreHandle_t lcd_mutex = NULL;
 char current_language[3] = "en";
 extern  int new_total;
 extern TimerHandle_t ozon_timer;
@@ -95,7 +155,7 @@ menu_state_t current_menu_state = MENU_IDLE;
 
 
 static const char *TAG = "LCD2004";
-static esp_err_t i2c_master_init(void) {
+static esp_err_t i2c_master_init(void) { //esp_err_t
     i2c_config_t conf = {
         .mode = I2C_MODE_MASTER,
         .sda_io_num = I2C_MASTER_SDA_IO,
@@ -109,7 +169,70 @@ static esp_err_t i2c_master_init(void) {
     return i2c_driver_install(I2C_MASTER_NUM, conf.mode, 0, 0, 0);
 }
 
+/**
+ * @brief Загружает пользовательский символ в CGRAM дисплея.
+ *
+ * @param location Адрес в CGRAM (от 0 до 7).
+ * @param charmap Массив из 8 байт, определяющий символ.
+ */
+void lcd_load_custom_char(uint8_t location, const uint8_t *charmap) {
+    if (location >= 8) return; // Можно загрузить только 8 символов
+    lcd_send_byte(0x40 + (location * 8), LCD_CMD); // Устанавливаем адрес CGRAM
+    for (int i = 0; i < 8; i++) {
+        lcd_send_byte(charmap[i], LCD_CHR);
+    }
+}
+
+/**
+ * @brief Загружает все необходимые пользовательские символы при старте.
+ */
+void lcd_create_custom_chars(void) {
+    lcd_load_custom_char(WIFI_SYMBOL_LEVEL_1, wifi_level_1);
+    lcd_load_custom_char(WIFI_SYMBOL_LEVEL_2, wifi_level_2);
+    lcd_load_custom_char(WIFI_SYMBOL_LEVEL_3, wifi_level_3);
+    lcd_load_custom_char(WIFI_SYMBOL_NO_CONN, wifi_no_connection);
+}
+
+
 esp_err_t lcd_send_byte(uint8_t data, uint8_t mode) {
+    esp_err_t err = ESP_FAIL;
+
+    if (xSemaphoreTake(lcd_mutex, portMAX_DELAY) == pdTRUE) {
+
+        uint8_t high_nibble = data & 0xF0;
+        uint8_t low_nibble = (data << 4) & 0xF0;
+
+        i2c_cmd_handle_t cmd = i2c_cmd_link_create();
+        if (cmd == NULL) {
+            ESP_LOGE(TAG, "Ошибка: не удалось выделить память для i2c команды");
+            xSemaphoreGive(lcd_mutex);
+            return ESP_ERR_NO_MEM;
+        }
+
+        i2c_master_start(cmd);
+        i2c_master_write_byte(cmd, (LCD_ADDR << 1) | I2C_MASTER_WRITE, true);
+
+        i2c_master_write_byte(cmd, high_nibble | mode | LCD_BACKLIGHT | EN, true);
+        i2c_master_write_byte(cmd, high_nibble | mode | LCD_BACKLIGHT, true);
+
+        i2c_master_write_byte(cmd, low_nibble | mode | LCD_BACKLIGHT | EN, true);
+        i2c_master_write_byte(cmd, low_nibble | mode | LCD_BACKLIGHT, true);
+
+        i2c_master_stop(cmd);
+
+        err = i2c_master_cmd_begin(I2C_MASTER_NUM, cmd, 1000 / portTICK_PERIOD_MS);
+
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "Ошибка передачи I2C: %s", esp_err_to_name(err));
+        }
+
+        i2c_cmd_link_delete(cmd);
+        xSemaphoreGive(lcd_mutex);
+    }
+    return err;
+}
+
+/*esp_err_t lcd_send_byte(uint8_t data, uint8_t mode) {
     uint8_t high_nibble = data & 0xF0;
     uint8_t low_nibble = (data << 4) & 0xF0;
 
@@ -137,10 +260,17 @@ esp_err_t lcd_send_byte(uint8_t data, uint8_t mode) {
 
     i2c_cmd_link_delete(cmd);
     return err;
-}
+}*/
 
 
 esp_err_t lcd_init(void) {
+	if(lcd_mutex == NULL){
+		lcd_mutex = xSemaphoreCreateMutex();
+		if(lcd_mutex == NULL){
+			ESP_LOGE(TAG, "Failed to create LCD mutex");
+			return ESP_FAIL;
+		}
+	}
     ESP_ERROR_CHECK(i2c_master_init());
     ESP_ERROR_CHECK(lcd_send_byte(0x33, LCD_CMD));  
     ESP_ERROR_CHECK(lcd_send_byte(0x32, LCD_CMD));
@@ -148,7 +278,22 @@ esp_err_t lcd_init(void) {
     ESP_ERROR_CHECK(lcd_send_byte(0x0C, LCD_CMD));  
     ESP_ERROR_CHECK(lcd_send_byte(0x06, LCD_CMD));  
 
+    lcd_create_custom_chars();
+
     return ESP_OK;
+}
+
+void lcd_display_network_status(void) {
+    lcd_set_cursor(0, 19);
+
+    if (wifi_mqtt_is_connected()) { // Используем нашу абстрактную функцию
+        // Здесь можно добавить логику для отображения уровня сигнала Wi-Fi,
+        // но для начала просто покажем иконку сильного сигнала.
+        lcd_send_byte(WIFI_SYMBOL_LEVEL_3, LCD_CHR);
+    } else {
+        // Если MQTT не подключен, показываем иконку отсутствия связи
+        lcd_send_byte(WIFI_SYMBOL_NO_CONN, LCD_CHR);
+    }
 }
 
 void lcd_display_string_utf8(const char *str) {
@@ -257,7 +402,7 @@ void lcd_thank_menu() {
 	}
 	else if(strcmp(current_language, "en") == 0){
 		lcd_clear();
-    vTaskDelay(pdMS_TO_TICKS(80));
+		vTaskDelay(pdMS_TO_TICKS(80));
 		lcd_set_cursor(0, 5);
     	lcd_display_string("AquaBox");
 
@@ -420,34 +565,20 @@ void online_payment_click(){
 	//lcd_clear();
 	vTaskDelay(pdMS_TO_TICKS(1000)); 
 	lcd_set_cursor(0, 0);
-	lcd_display_string("Click orqali to'lov");
-	vTaskDelay(pdMS_TO_TICKS(500)); 
-	char buffer[10];
-	lcd_set_cursor(0, 1);
-	vTaskDelay(pdMS_TO_TICKS(500)); 
-	snprintf(buffer, sizeof(buffer), "Sum: %d", added_cash);
-	lcd_display_string(buffer);
+	lcd_display_string("Click orqali to'lov:");
 	vTaskDelay(pdMS_TO_TICKS(500)); 
 }
 
 void online_payment_payme(){
 	lcd_clear();
 	lcd_set_cursor(0, 0);
-	lcd_display_string("Payme orqali to'lov");
-	char buffer[10];
-	lcd_set_cursor(0, 1);
-	snprintf(buffer, sizeof(buffer), "Sum: %d", added_cash);
-	lcd_display_string(buffer);
+	lcd_display_string("Payme orqali to'lov:");
 }
 
 void online_payment_uzum(){
 	lcd_clear();
 	lcd_set_cursor(0, 0);
-	lcd_display_string("Uzum orqali to'lov");
-	char buffer[10];
-	lcd_set_cursor(0, 1);
-	snprintf(buffer, sizeof(buffer), "Sum: %d", added_cash);
-	lcd_display_string(buffer);
+	lcd_display_string("Uzum orqali to'lov:");
 }
 
 
@@ -797,6 +928,8 @@ void lcd_show_zero_cash(void) {
 
 
 void menu_display(void) {
+
+	lcd_display_network_status();
 	if (current_menu_state == MENU_OZON) {
 	    return;  
 	}
@@ -1934,6 +2067,7 @@ void menu_display(void) {
 					break;
 				case MENU_OTA_UPDATE:
 					if(ota_requested == true){
+						lcd_clear();
 						lcd_set_cursor(2, 0);
 			            char buffer4[20];
 			            lcd_display_string("Updating Firmware");

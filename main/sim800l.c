@@ -6,18 +6,21 @@
 #include "freertos/task.h"
 #include "driver/uart.h"
 #include "esp_log.h"
-#include "mqtt_client.h"
 #include "nvs.h"
 #include "nvs_flash.h"
-#include "esp_err.h"
 #include "lcd.h"
 #include "control_unit.h"
 #include "bill_acceptor.h"
+#include "sim800l.h"
 #include "driver/gpio.h"
 #include "ota_update.h"
 #include "freertos/semphr.h"
 #include "bill_acceptor_ict104u.h"
+#include "header/mqtt_manager.h"
 
+char transaction_id[50] = {0};
+
+extern float dispensed_liters;
 
 volatile bool ota_requested = false;
 SemaphoreHandle_t sim800_mutex = NULL; 
@@ -48,6 +51,7 @@ extern TimerHandle_t inactivity_timer;
 
 extern QueueHandle_t mqttQueueDevice;
 extern QueueHandle_t mqttQueuePayment;
+extern QueueHandle_t mqttQueueTransactionError;
 
 extern TaskHandle_t sim800l_task_handle;
 extern TaskHandle_t read_task_handle;
@@ -60,6 +64,7 @@ volatile int g_sim800_signal_dbm = -120;
 extern TimerHandle_t mqtt_watchdog_timer;
 extern int CALIBRATION_FACTOR;
 #define MQTT_TOPIC "devices"
+#define MQTT_TRANSACTION_PUBACK "transaction_puback"
 #define MQTT_TRANSACTION_TOPIC "transaction"
 #define MQTT_ONLINE_TOPIC "device/"
 #define MQTT_ENCASHMENT_TOPIC "encashment"
@@ -83,6 +88,7 @@ extern volatile int new_total;
 char imei[16]; 
 char last_4_digits[5]; 
 bool transaction_sent = false;
+bool encashment_sent = false;
 int sum_totalcash = 0; 
 extern int litres_price;
 extern char current_language[3];
@@ -90,6 +96,8 @@ char apn[32]  = {0};
 char apn_user[32] = {0};
 char apn_pass[32] = {0};
 
+
+#define NVS_QUEUE_KEY "tx_queue"
 //extern uzs_nominal_t uz_bills;
 
 void send_at_command(const char *command, char *response, int response_size, int timeout_ms, const char *expected_response);
@@ -100,13 +108,64 @@ void send_transaction_message_once() {
         transaction_sent = true; 
     }
 }
+void reset_transaction_sent_flag(void) {
+    transaction_sent = false;
+    ESP_LOGI(TAG, "Флаг отправки транзакции сброшен для новой сессии.");
+}
 
+bool sim800l_get_imei_and_shutdown(char* imei_buffer, size_t buffer_size)
+{
+    char response[256];
+
+    // Включаем модем (если он управляется по питанию) или выводим из сброса
+    // gpio_set_level(POWER_KEY_PIN, 1);
+    // vTaskDelay(pdMS_TO_TICKS(1000));
+    // gpio_set_level(POWER_KEY_PIN, 0);
+
+    ESP_LOGI(TAG, "Включаем SIM800L для получения IMEI...");
+
+    int retries = 10;
+    bool ready = false;
+    while(retries-- > 0) {
+        send_at_command("AT", response, sizeof(response), 1000, "OK");
+        if(strstr(response, "OK")) {
+            ready = true;
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+
+    if (!ready) {
+        ESP_LOGE(TAG, "SIM800L не отвечает на AT-команды.");
+        return false;
+    }
+
+
+    send_at_command("ATE0", response, sizeof(response), 1000, "OK");
+
+
+    if (!sim800l_get_imei_to_variable()) {
+        ESP_LOGE(TAG, "Не удалось получить IMEI.");
+        return false;
+    }
+
+    strncpy(imei_buffer, imei, buffer_size - 1);
+    imei_buffer[buffer_size - 1] = '\0';
+
+    ESP_LOGI(TAG, "IMEI получен: %s. Отключаем модем.", imei_buffer);
+
+    send_at_command("AT+CFUN=0", response, sizeof(response), 5000, "OK");
+
+    // Если у вас есть пин управления питанием, можно полностью его выключить.
+    // gpio_set_level(POWER_ENABLE_PIN, 0);
+
+    return true;
+}
 
 static inline void uart_lock  (void) { xSemaphoreTakeRecursive(sim800_mutex, portMAX_DELAY); }
 static inline void uart_unlock(void) { xSemaphoreGiveRecursive(sim800_mutex); }
 
 
-/* запись */
 static inline int sim800_write(const void *buf, size_t len)
 {
     uart_lock();
@@ -115,7 +174,6 @@ static inline int sim800_write(const void *buf, size_t len)
     return r;
 }
 
-/* чтение */
 static inline int sim800_read(void *buf, size_t len, TickType_t to)
 {
     uart_lock();
@@ -124,16 +182,177 @@ static inline int sim800_read(void *buf, size_t len, TickType_t to)
     return r;
 }
 
-/* flush / ожидание опустошения FIFO */
+
 static inline void sim800_flush(void)
 {
     uart_lock();
     uart_flush(UART_PORT);
     uart_unlock();
 }
+static void send_puback(uint16_t packet_id)
+{
+    uint8_t puback_packet[4];
+    puback_packet[0] = 0x40;
+    puback_packet[1] = 0x02;
+    puback_packet[2] = (packet_id >> 8) & 0xFF; // Packet ID MSB
+    puback_packet[3] = packet_id & 0xFF;        // Packet ID LSB
 
+    ESP_LOGI(TAG, "Отправка PUBACK для Packet ID: %d", packet_id);
+    uart_write_bytes(UART_PORT, (const char *)puback_packet, 4);
+}
+
+
+void send_transaction_message_epay(int transaction_amount) {
+    //sum_totalcash = sum_totalcash + transaction_amount;
+    /*esp_err_t err = store_sum_totalcash(sum_totalcash);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to store sum_totalcash in NVS!");
+    }*/
+
+    const char* money_source_str = "{}";
+
+    float liters_sold_for_this_report = 0.0f;
+    float dispensed_liters_for_this_report = 0.0f;
+
+    char *topic_buffer = NULL;
+    char *json_data = NULL;
+
+    int topic_len = snprintf(NULL, 0, "%s", MQTT_TRANSACTION_TOPIC) + 1;
+    topic_buffer = malloc(topic_len);
+
+    int json_len = snprintf(NULL, 0,
+        "{\"aquabox\":\"%s\", \"amount\":%d, \"liters_sold\":%.2f, \"dispensed_liters\":%.2f, \"amount_money\":%d, \"type_cash\":\"e-wallet\", \"money_source\":%s}",
+        imei, transaction_amount, liters_sold_for_this_report, dispensed_liters_for_this_report, sum_totalcash, money_source_str) + 1;
+    json_data = malloc(json_len);
+
+    if (!topic_buffer || !json_data) {
+        ESP_LOGE(TAG, "Failed to allocate memory for e-pay transaction message!");
+        free(topic_buffer);
+        free(json_data);
+        return;
+    }
+
+    snprintf(topic_buffer, topic_len, "%s", MQTT_TRANSACTION_TOPIC);
+    snprintf(json_data, json_len,
+        "{\"aquabox\":\"%s\", \"amount\":%d, \"liters_sold\":%.2f, \"dispensed_liters\":%.2f, \"amount_money\":%d, \"type_cash\":\"e-wallet\", \"money_source\":%s}",
+        imei, transaction_amount, liters_sold_for_this_report, dispensed_liters_for_this_report, sum_totalcash, money_source_str);
+
+    ESP_LOGI(TAG, "Sending e-pay transaction message to topic: %s", topic_buffer);
+    ESP_LOGI(TAG, "Payload: %s", json_data);
+
+    add_transaction_to_queue(json_data);
+
+    /*if (mqtt_publish_qos1(topic_buffer, json_data)) {
+        ESP_LOGI(TAG, "E-pay transaction message sent successfully.");
+        delete_transaction_from_nvs();
+    } else {
+        ESP_LOGE(TAG, "Failed to send e-pay transaction message.");
+        //save_transaction_to_nvs(json_data);
+        add_transaction_to_queue(json_data);
+    }*/
+
+    free(json_data);
+    free(topic_buffer);
+}
+
+
+void send_transaction_puback(){
+		char *topic_buffer = NULL;
+	    char *json_data = NULL;
+
+	    int topic_len = snprintf(NULL, 0, "%s", MQTT_TRANSACTION_PUBACK) + 1;
+	    topic_buffer = malloc(topic_len);
+
+	    int json_len = snprintf(NULL, 0,
+	    		"{\"trans_id\":\"%s\"}",
+		transaction_id) + 1;
+	    json_data = malloc(json_len);
+
+	    if (!topic_buffer || !json_data) {
+	        ESP_LOGE(TAG, "Failed to allocate memory for transaction message!");
+	        free(topic_buffer);
+	        free(json_data);
+	        return;
+	    }
+
+	    snprintf(topic_buffer, topic_len, "%s", MQTT_TRANSACTION_PUBACK);
+	    snprintf(json_data, json_len,
+	    	"{\"trans_id\":\"%s\"}",
+	    	transaction_id);
+
+
+	    free(json_data);
+	    free(topic_buffer);
+}
 
 void send_transaction_message() {
+    int final_new_total = new_total;
+    float final_sold_litres = sold_litres;
+    float final_dispensed_liters = dispensed_liters;
+
+    ESP_LOGI(TAG, "Финализация транзакции: Сумма=%d, Продано=%.2f, Налито=%.2f",
+             final_new_total, final_sold_litres, final_dispensed_liters);
+
+    sum_totalcash = sum_totalcash + final_new_total;
+    esp_err_t err = store_sum_totalcash(sum_totalcash);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Не удалось сохранить sum_totalcash в NVS!");
+    }
+
+    struct BanknoteCounts banknote_details;
+    get_ict104u_banknote_details(&banknote_details);
+
+    char money_source_str[512] = "{";
+    char temp_str[64];
+    bool first_entry = true;
+
+
+    if (banknote_details.count_1000 > 0)   { snprintf(temp_str, sizeof(temp_str), "\"banknote_1000\":%d", banknote_details.count_1000); strcat(money_source_str, temp_str); first_entry = false; }
+    if (banknote_details.count_2000 > 0)   { if (!first_entry) strcat(money_source_str, ","); snprintf(temp_str, sizeof(temp_str), "\"banknote_2000\":%d", banknote_details.count_2000); strcat(money_source_str, temp_str); first_entry = false; }
+    if (banknote_details.count_5000 > 0)   { if (!first_entry) strcat(money_source_str, ","); snprintf(temp_str, sizeof(temp_str), "\"banknote_5000\":%d", banknote_details.count_5000); strcat(money_source_str, temp_str); first_entry = false; }
+    if (banknote_details.count_10000 > 0)  { if (!first_entry) strcat(money_source_str, ","); snprintf(temp_str, sizeof(temp_str), "\"banknote_10000\":%d", banknote_details.count_10000); strcat(money_source_str, temp_str); first_entry = false; }
+    if (banknote_details.count_20000 > 0)  { if (!first_entry) strcat(money_source_str, ","); snprintf(temp_str, sizeof(temp_str), "\"banknote_20000\":%d", banknote_details.count_20000); strcat(money_source_str, temp_str); first_entry = false; }
+    if (banknote_details.count_50000 > 0)  { if (!first_entry) strcat(money_source_str, ","); snprintf(temp_str, sizeof(temp_str), "\"banknote_50000\":%d", banknote_details.count_50000); strcat(money_source_str, temp_str); first_entry = false; }
+    if (banknote_details.count_100000 > 0) { if (!first_entry) strcat(money_source_str, ","); snprintf(temp_str, sizeof(temp_str), "\"banknote_100000\":%d", banknote_details.count_100000); strcat(money_source_str, temp_str); first_entry = false; }
+    if (banknote_details.count_200000 > 0) { if (!first_entry) strcat(money_source_str, ","); snprintf(temp_str, sizeof(temp_str), "\"banknote_200000\":%d", banknote_details.count_200000); strcat(money_source_str, temp_str); first_entry = false; }
+
+    strcat(money_source_str, "}");
+
+    char *topic_buffer = NULL;
+    char *json_data = NULL;
+
+    int topic_len = snprintf(NULL, 0, "%s", MQTT_TRANSACTION_TOPIC) + 1;
+    topic_buffer = malloc(topic_len);
+
+    int json_len = snprintf(NULL, 0,
+    		"{\"aquabox\":\"%s\", \"amount\":%d, \"liters_sold\":%.2f, \"dispensed_liters\":%.2f, \"amount_money\":%d, \"type_cash\":\"cash\", \"money_source\":%s}",
+        imei, final_new_total, final_sold_litres, final_dispensed_liters, sum_totalcash, money_source_str) + 1;
+    json_data = malloc(json_len);
+
+    if (!topic_buffer || !json_data) {
+        ESP_LOGE(TAG, "Failed to allocate memory for transaction message!");
+        free(topic_buffer);
+        free(json_data);
+        return;
+    }
+
+    snprintf(topic_buffer, topic_len, "%s", MQTT_TRANSACTION_TOPIC);
+    snprintf(json_data, json_len,
+        "{\"aquabox\":\"%s\", \"amount\":%d, \"liters_sold\":%.2f, \"dispensed_liters\":%.2f, \"amount_money\":%d, \"type_cash\":\"cash\", \"money_source\":%s}",
+        imei, final_new_total, final_sold_litres, final_dispensed_liters, sum_totalcash, money_source_str);
+
+    ESP_LOGI(TAG, "Сохранение транзакции в NVS перед отправкой: %s", json_data);
+
+    //save_transaction_to_nvs(json_data);
+
+    add_transaction_to_queue(json_data);
+
+
+    free(json_data);
+    free(topic_buffer);
+}
+
+/*void send_transaction_message() {
     sum_totalcash = sum_totalcash + new_total;
     esp_err_t err = store_sum_totalcash(sum_totalcash);
     if (err == ESP_OK) {
@@ -170,8 +389,8 @@ void send_transaction_message() {
     topic_buffer = malloc(topic_len);
 
     int json_len = snprintf(NULL, 0,
-        "{\"aquabox\":\"%s\", \"amount\":%d, \"liters_sold\":%.2f, \"amount_money\":%d, \"type_cash\":\"cash\", \"money_source\":%s}",
-        imei, new_total, sold_litres, sum_totalcash, money_source_str) + 1;
+    		"{\"aquabox\":\"%s\", \"amount\":%d, \"liters_sold\":%.2f, \"dispensed_liters\":%.2f, \"amount_money\":%d, \"type_cash\":\"cash\", \"money_source\":%s}",
+        imei, new_total, sold_litres, dispensed_liters, sum_totalcash, money_source_str) + 1;
     json_data = malloc(json_len);
 
     if (!topic_buffer || !json_data) {
@@ -183,8 +402,8 @@ void send_transaction_message() {
 
     snprintf(topic_buffer, topic_len, "%s", MQTT_TRANSACTION_TOPIC);
     snprintf(json_data, json_len,
-        "{\"aquabox\":\"%s\", \"amount\":%d, \"liters_sold\":%.2f, \"amount_money\":%d, \"type_cash\":\"cash\", \"money_source\":%s}",
-        imei, new_total, sold_litres, sum_totalcash, money_source_str);
+        "{\"aquabox\":\"%s\", \"amount\":%d, \"liters_sold\":%.2f, \"dispensed_liters\":%.2f, \"amount_money\":%d, \"type_cash\":\"cash\", \"money_source\":%s}",
+        imei, new_total, sold_litres, dispensed_liters, sum_totalcash, money_source_str);
 
     ESP_LOGI(TAG, "Sending transaction message to topic: %s", topic_buffer);
     ESP_LOGI(TAG, "Payload: %s", json_data);
@@ -193,55 +412,6 @@ void send_transaction_message() {
         ESP_LOGI(TAG, "Transaction message sent successfully.");
         delete_transaction_from_nvs(json_data);
         reset_ict104u_banknote_counts();
-    } else {
-        ESP_LOGE(TAG, "Failed to send transaction message.");
-        save_transaction_to_nvs(json_data);
-    }
-
-    free(json_data);
-    free(topic_buffer);
-}
-
-
-
-/*void send_transaction_message() {
-    sum_totalcash = sum_totalcash + new_total;
-    esp_err_t err = store_sum_totalcash(sum_totalcash);
-    if (err == ESP_OK) {
-        ESP_LOGI(TAG, "sum_totalcash (%d) stored in NVS.", sum_totalcash);
-    } else {
-        ESP_LOGE(TAG, "Failed to store sum_totalcash in NVS!");
-    }
-
-    int needed_topic_size = snprintf(NULL, 0, "%s", MQTT_TRANSACTION_TOPIC) + 1;
-    char *topic_buffer = (char *)malloc(needed_topic_size);
-    if (!topic_buffer) {
-        ESP_LOGE(TAG, "Failed to allocate memory for transaction topic buffer!");
-        return;
-    }
-    snprintf(topic_buffer, needed_topic_size, "%s", MQTT_TRANSACTION_TOPIC);
-
-    int needed_size_json = snprintf(NULL, 0,
-        "{\"aquabox\":\"%s\", \"amount\":\"%d\", \"liters_sold\":\"%.2f\", \"amount_money\":\"%d\", \"type_cash\":\"cash\"}",
-        imei, new_total, sold_litres, sum_totalcash
-    ) + 1;
-    char *json_data = (char *)malloc(needed_size_json);
-    if (!json_data) {
-        ESP_LOGE(TAG, "Failed to allocate memory for transaction JSON data!");
-        free(topic_buffer);
-        return;
-    }
-    snprintf(json_data, needed_size_json,
-        "{\"aquabox\":\"%s\", \"amount\":\"%d\", \"liters_sold\":\"%.2f\", \"amount_money\":\"%d\", \"type_cash\":\"cash\"}",
-        imei, new_total, sold_litres, sum_totalcash
-    );
-
-
-    ESP_LOGI(TAG, "Sending transaction message to topic: %s", topic_buffer);
-    if (mqtt_publish(topic_buffer, json_data)) {
-        ESP_LOGI(TAG, "Transaction message sent successfully.");
-        delete_transaction_from_nvs(json_data);
-        
     } else {
         ESP_LOGE(TAG, "Failed to send transaction message.");
         save_transaction_to_nvs(json_data);
@@ -293,6 +463,7 @@ void restart_sim800l()
 
     if (new_total <= 0) {
         ESP_LOGW("SIM800L", "💥 Перезапуск всей системы после SIM800L...");
+        perform_soft_reset();
         esp_restart();
         //sim800l_init();
     }
@@ -327,7 +498,10 @@ bool mqtt_is_connected() {
 }
 
 void send_encashments_message_once() {
-    send_encashment_message();
+	if (!encashment_sent) {
+			send_encashment_message();
+	        encashment_sent = true;
+	    }
 }
 
 void send_encashment_message() {
@@ -354,11 +528,15 @@ void send_encashment_message() {
         imei, sum_totalcash
     );
     ESP_LOGI(TAG, "Sending encashment message to topic: %s", topic_buffer);
-    if (mqtt_publish(topic_buffer, json_data)) {
+
+
+    add_transaction_to_queue(json_data);
+
+    /*if (mqtt_publish(topic_buffer, json_data)) {
         ESP_LOGI(TAG, "Encashment message sent successfully.");
     } else {
         ESP_LOGE(TAG, "Failed to send encashment message.");
-    }
+    }*/
 
     free(json_data);
     free(topic_buffer);
@@ -692,7 +870,7 @@ bool sim800l_init(void)
     send_at_command("AT", response, response_size, 1000, "OK");
     if (!strstr(response, "OK")) {
         ESP_LOGE(TAG, "No response from SIM800L.");
-        free(response); // Освобождаем выделенную память перед выходом
+        free(response);
         return false;
     }
 
@@ -1029,7 +1207,7 @@ void mqtt_poll_and_dispatch(void)
     size_t len = 0;
     uint8_t *dyn_buf = (uint8_t *)malloc(capacity);
     if (!dyn_buf) {
-        ESP_LOGE(TAG, "Failed to allocate memory for dyn_buf");
+        ESP_LOGE(TAG, "Fail allocate memory for dyn_buf");
         return;
     }
 
@@ -1045,7 +1223,7 @@ void mqtt_poll_and_dispatch(void)
                 }
                 uint8_t *new_ptr = (uint8_t *)realloc(dyn_buf, capacity);
                 if (!new_ptr) {
-                    ESP_LOGE(TAG, "❌ Failed to realloc dyn_buf");
+                    ESP_LOGE(TAG, "realloc dyn_buf");
                     free(dyn_buf);
                     return;
                 }
@@ -1120,12 +1298,14 @@ void mqtt_poll_and_dispatch(void)
         parse_pos += topic_length;
         left_in_packet -= topic_length;
 
+        uint16_t packet_id = 0;
         if (qos == 1) {
             if (left_in_packet < 2) {
                 free(topic_buf);
                 pos += remaining_length;
                 continue;
             }
+            packet_id = (dyn_buf[parse_pos] << 8) | dyn_buf[parse_pos + 1];
             parse_pos += 2;
             left_in_packet -= 2;
         }
@@ -1141,15 +1321,18 @@ void mqtt_poll_and_dispatch(void)
         memcpy(payload, &dyn_buf[parse_pos], payload_len);
         payload[payload_len] = '\0';
 
-        ESP_LOGI(TAG, "📨 MQTT: topic='%s', payload='%s'", topic_buf, payload);
+        ESP_LOGI(TAG, "MQTT: topic='%s', payload='%s'", topic_buf, payload);
         
-        // Замените блок if/else if на этот:
-		if (strncmp(topic_buf, "device/", 7) == 0 && mqttQueueDevice) {
+		if (strncmp(topic_buf, "command/", 8) == 0 && mqttQueueDevice) {
 		    xQueueSend(mqttQueueDevice, payload, 0);
 		} else if (strncmp(topic_buf, "payment/", 8) == 0 && mqttQueuePayment) {
 		    xQueueSend(mqttQueuePayment, payload, 0);
-		} else {
-		    ESP_LOGW(TAG, "Received message on unhandled topic: %s", topic_buf);
+		    if (qos == 1 && packet_id != 0){
+		    	send_puback(packet_id);
+		    }
+		}
+		else {
+		    ESP_LOGW(TAG, "Received message on topic: %s", topic_buf);
 		}
 
         free(topic_buf);
@@ -1424,8 +1607,166 @@ bool mqtt_subscribe(const char *topic) {
     return true;
 }
 
-static uint16_t mqtt_packet_id = 1;  
 
+
+static uint16_t mqtt_packet_id = 1;
+
+bool mqtt_publish_qos1(const char *topic, const char *payload) {
+    size_t neededSize = 512;
+    // Используем uint8_t для буфера ответа, чтобы избежать проблем с типами при поиске бинарных данных
+    uint8_t *response = (uint8_t *)malloc(neededSize);
+    if (!response) {
+        ESP_LOGE(TAG, "Failed to allocate memory for mqtt_publish response.");
+        return false;
+    }
+
+    uart_flush(UART_PORT);
+    vTaskDelay(pdMS_TO_TICKS(300));
+
+    int offset = 0;
+    ESP_LOGI(TAG, "Publishing message with QoS 1 to topic \"%s\"", topic);
+
+    int topic_len = strlen(topic);
+    int payload_len = strlen(payload);
+
+    // [Fixed Header] + [Remaining Length] + [Topic Length] + [Topic] + [Packet ID] + [Payload]
+    int remaining_length = 2 + topic_len + 2 + payload_len;
+
+    // Выделяем память под пакет
+    uint8_t *mqtt_publish_packet = (uint8_t *)malloc(remaining_length + 10); // +10 байт для заголовка и запаса
+    if (!mqtt_publish_packet) {
+        ESP_LOGE(TAG, "Failed to allocate memory for MQTT publish packet.");
+        free(response);
+        return false;
+    }
+
+    // Fixed Header: PUBLISH, DUP=0, QoS=1, RETAIN=0
+    mqtt_publish_packet[offset++] = 0x32;
+
+    // Remaining Length (кодирование)
+    int temp_remaining_length = remaining_length;
+    do {
+        uint8_t encoded_byte = temp_remaining_length % 128;
+        temp_remaining_length /= 128;
+        if (temp_remaining_length > 0) encoded_byte |= 0x80;
+        mqtt_publish_packet[offset++] = encoded_byte;
+    } while (temp_remaining_length > 0);
+
+    // Topic Name
+    mqtt_publish_packet[offset++] = (topic_len >> 8) & 0xFF;
+    mqtt_publish_packet[offset++] = topic_len & 0xFF;
+    memcpy(&mqtt_publish_packet[offset], topic, topic_len);
+    offset += topic_len;
+
+    // Packet Identifier (обязательно для QoS > 0)
+    uint16_t packet_id = mqtt_packet_id++;
+    if (mqtt_packet_id == 0) mqtt_packet_id = 1; // ID 0 зарезервирован
+    mqtt_publish_packet[offset++] = (packet_id >> 8) & 0xFF;
+    mqtt_publish_packet[offset++] = packet_id & 0xFF;
+
+    // Payload
+    memcpy(&mqtt_publish_packet[offset], payload, payload_len);
+    offset += payload_len;
+
+    // --- Отправка данных через SIM800L ---
+
+    // Используем временный буфер для AT-команд
+    char at_cmd[32];
+    snprintf(at_cmd, sizeof(at_cmd), "AT+CIPSEND=%d", offset);
+
+    // Используем response буфер для ответа на AT-команду
+    send_at_command(at_cmd, (char*)response, neededSize, 5000, ">");
+
+    if (!strstr((char*)response, ">")) {
+        count_fail_publish++;
+        ESP_LOGE(TAG, "Failed to initiate data send. Modem did not respond with '>'.");
+        uart_flush(UART_PORT);
+        free(mqtt_publish_packet);
+        free(response);
+        if (count_fail_publish >= 3) {
+            restart_sim800l();
+            count_fail_publish = 0;
+        }
+        return false;
+    }
+
+    // Отправляем сам MQTT пакет
+    uart_write_bytes(UART_PORT, (const char *)mqtt_publish_packet, offset);
+    free(mqtt_publish_packet); // Память больше не нужна
+
+    // --- УЛУЧШЕННАЯ ЛОГИКА ОЖИДАНИЯ ОТВЕТА ---
+
+    bool send_ok_received = false;
+    bool puback_received = false;
+    bool error_occurred = false;
+
+    TickType_t start_time = xTaskGetTickCount();
+    const TickType_t timeout = pdMS_TO_TICKS(15000); // Общий таймаут 15 секунд
+
+    ESP_LOGI(TAG, "Packet sent, waiting for SEND OK and PUBACK for PID %d...", packet_id);
+
+    while (xTaskGetTickCount() - start_time < timeout) {
+        // Читаем доступные данные из UART
+        int len = uart_read_bytes(UART_PORT, response, neededSize - 1, pdMS_TO_TICKS(500));
+
+        if (len > 0) {
+            response[len] = '\0'; // Завершаем строку для strstr
+
+            // 1. Проверяем на текстовые ответы
+            if (strstr((char*)response, "SEND OK")) {
+                ESP_LOGI(TAG, "SEND OK received.");
+                send_ok_received = true;
+            }
+            if (strstr((char*)response, "SEND FAIL") || strstr((char*)response, "ERROR")) {
+                ESP_LOGE(TAG, "Received SEND FAIL or ERROR from modem.");
+                error_occurred = true;
+                break; // Выходим из цикла при ошибке
+            }
+
+            // 2. Ищем PUBACK пакет в полученных данных
+            for (int i = 0; i <= len - 4; ++i) {
+                // Ищем заголовок PUBACK (0x40), длину (0x02) и сверяем Packet ID
+                if (response[i] == 0x40 && response[i+1] == 0x02) {
+                    uint16_t received_packet_id = (response[i+2] << 8) | response[i+3];
+                    if (received_packet_id == packet_id) {
+                        ESP_LOGI(TAG, "Received valid PUBACK for PID %d", packet_id);
+                        puback_received = true;
+                        break; // Выходим из внутреннего цикла for
+                    }
+                }
+            }
+        }
+
+        // Если получены оба подтверждения, завершаем успешно
+        if (send_ok_received && puback_received) {
+            break;
+        }
+    }
+
+    free(response);
+
+    // Финальная проверка
+    if (send_ok_received && puback_received) {
+        ESP_LOGI(TAG, "QoS 1 publish successful for PID %d.", packet_id);
+        count_fail_publish = 0;
+        if (mqtt_watchdog_timer) xTimerReset(mqtt_watchdog_timer, 0);
+        return true;
+    } else {
+        // Логируем, чего именно не хватило для успеха
+        if (error_occurred) {
+            ESP_LOGE(TAG, "QoS 1 publish failed due to modem error.");
+        } else if (!send_ok_received) {
+            ESP_LOGE(TAG, "QoS 1 publish failed: did not receive SEND OK.");
+        } else if (!puback_received) {
+            ESP_LOGE(TAG, "QoS 1 publish failed: received SEND OK, but no PUBACK for PID %d.", packet_id);
+        } else {
+            ESP_LOGE(TAG, "QoS 1 publish failed due to timeout.");
+        }
+        return false;
+    }
+}
+
+/*
 bool mqtt_publish_qos1(const char *topic, const char *payload) {
     size_t neededSize = 512;
     char *response = (char *)malloc(neededSize);
@@ -1543,6 +1884,7 @@ bool mqtt_publish_qos1(const char *topic, const char *payload) {
     free(response);
     return false;
 }
+*/
 
 /*// Функция публикации сообщения MQTT
 bool mqtt_publish_qos1(const char *topic, const char *payload) {
@@ -1684,8 +2026,128 @@ bool mqtt_publish_qos1(const char *topic, const char *payload) {
     }
 }*/
 
-// Функция публикации сообщения MQTT
 bool mqtt_publish(const char *topic, const char *payload) {
+    size_t neededSize = 512;
+    char *response = (char *)malloc(neededSize);
+    if (!response) {
+        ESP_LOGE(TAG, "Failed to allocate memory for mqtt_publish response.");
+        return false;
+    }
+
+    uart_flush(UART_PORT);
+    vTaskDelay(pdMS_TO_TICKS(300));
+
+    int offset = 0;
+    ESP_LOGI(TAG, "Publishing message with QoS 0 to topic \"%s\"", topic);
+
+    // --- Построение MQTT PUBLISH пакета ---
+    int topic_len = strlen(topic);
+    int payload_len = strlen(payload);
+    int remaining_length = 2 + topic_len + payload_len;
+
+    uint8_t *mqtt_publish_packet = (uint8_t *)malloc(remaining_length + 10); // +10 байт для заголовков
+    if (!mqtt_publish_packet) {
+        ESP_LOGE(TAG, "Failed to allocate memory for MQTT publish packet.");
+        free(response);
+        return false;
+    }
+
+    // Fixed Header: PUBLISH, DUP=0, QoS=0, RETAIN=0
+    mqtt_publish_packet[offset++] = 0x30;
+
+    // Remaining Length
+    int temp_remaining_length = remaining_length;
+    do {
+        uint8_t encoded_byte = temp_remaining_length % 128;
+        temp_remaining_length /= 128;
+        if (temp_remaining_length > 0) {
+            encoded_byte |= 0x80;
+        }
+        mqtt_publish_packet[offset++] = encoded_byte;
+    } while (temp_remaining_length > 0);
+
+    // Topic Name
+    mqtt_publish_packet[offset++] = (topic_len >> 8) & 0xFF;
+    mqtt_publish_packet[offset++] = topic_len & 0xFF;
+    memcpy(&mqtt_publish_packet[offset], topic, topic_len);
+    offset += topic_len;
+
+    // Payload
+    memcpy(&mqtt_publish_packet[offset], payload, payload_len);
+    offset += payload_len;
+
+    // --- Отправка данных через SIM800L ---
+    snprintf(response, neededSize, "AT+CIPSEND=%d", offset);
+    send_at_command(response, response, neededSize, 5000, ">");
+
+    if (!strstr(response, ">")) {
+        count_fail_publish++;
+        ESP_LOGE(TAG, "Failed to initiate data send. Modem did not respond with '>'.");
+        uart_flush(UART_PORT);
+        free(mqtt_publish_packet);
+        free(response);
+        if (count_fail_publish >= 3) {
+            restart_sim800l();
+            count_fail_publish = 0;
+        }
+        return false;
+    }
+
+    // Отправляем MQTT пакет
+    uart_write_bytes(UART_PORT, (const char *)mqtt_publish_packet, offset);
+    free(mqtt_publish_packet); // Память больше не нужна
+
+    // --- УЛУЧШЕННАЯ ЛОГИКА ОЖИДАНИЯ ОТВЕТА ---
+
+    bool send_ok_received = false;
+    bool error_occurred = false;
+
+    TickType_t start_time = xTaskGetTickCount();
+    const TickType_t timeout = pdMS_TO_TICKS(10000); // Общий таймаут 10 секунд
+
+    ESP_LOGI(TAG, "Packet sent, waiting for SEND OK...");
+
+    while (xTaskGetTickCount() - start_time < timeout) {
+        // Читаем данные из UART с небольшим таймаутом
+        // ИСПРАВЛЕНА КРИТИЧЕСКАЯ ОШИБКА: sizeof(response) заменен на neededSize
+        int len = uart_read_bytes(UART_PORT, (uint8_t *)response, neededSize - 1, pdMS_TO_TICKS(500));
+
+        if (len > 0) {
+            response[len] = '\0';
+            ESP_LOGD(TAG, "Received chunk from modem: %s", response);
+
+            if (strstr(response, "SEND OK")) {
+                ESP_LOGI(TAG, "SEND OK received.");
+                send_ok_received = true;
+                break; // Успех, выходим из цикла
+            }
+            if (strstr(response, "SEND FAIL") || strstr(response, "ERROR")) {
+                ESP_LOGE(TAG, "Received SEND FAIL or ERROR from modem.");
+                error_occurred = true;
+                break; // Ошибка, выходим из цикла
+            }
+        }
+    }
+
+    // Финальная проверка и освобождение ресурсов
+    if (send_ok_received) {
+        ESP_LOGI(TAG, "QoS 0 message published successfully.");
+        count_fail_publish = 0;
+        if (mqtt_watchdog_timer) xTimerReset(mqtt_watchdog_timer, 0);
+        free(response);
+        return true;
+    } else {
+        if (error_occurred) {
+            ESP_LOGE(TAG, "Failed to send MQTT packet: modem reported an error.");
+        } else {
+            ESP_LOGE(TAG, "Failed to send MQTT packet: no 'SEND OK' response within timeout.");
+        }
+        uart_flush(UART_PORT);
+        free(response);
+        return false;
+    }
+}
+/*bool mqtt_publish(const char *topic, const char *payload) {
     size_t neededSize = 512;
     char *response = (char *)malloc(neededSize);
     if (!response) {
@@ -1796,8 +2258,8 @@ bool mqtt_publish(const char *topic, const char *payload) {
         free(response);
         return false;
     }
-}
-// Функция загрузки цены из NVS
+}*/
+
 void load_price_from_nvs() {
     nvs_handle_t my_handle;
     esp_err_t err = nvs_open(NVS_NAMESPACE1, NVS_READONLY, &my_handle);
@@ -1816,7 +2278,7 @@ void load_price_from_nvs() {
     }
 }
 
-// Функция сохранения цены в NVS
+
 void save_price_to_nvs(int new_price) {
     nvs_handle_t my_handle;
     esp_err_t err = nvs_open(NVS_NAMESPACE1, NVS_READWRITE, &my_handle);
@@ -1842,12 +2304,20 @@ void parse_incoming_payment(const char *payload) {
         return;
     }
 
+    if(inactivity_timer){
+       xTimerReset(inactivity_timer, 0);
+    }
+
     cJSON *system    = cJSON_GetObjectItemCaseSensitive(root_payment, "system");
     cJSON *amount    = cJSON_GetObjectItemCaseSensitive(root_payment, "amount");
     cJSON *timestamp = cJSON_GetObjectItemCaseSensitive(root_payment, "timestamp");
+    cJSON *trans_id =  cJSON_GetObjectItemCaseSensitive(root_payment, "trans_id");
+
 
     if (cJSON_IsString(system) && system->valuestring != NULL) {
         bool valid_system = false;
+
+        send_transaction_puback();
 
         if (strcmp(system->valuestring, "uzumbank") == 0) {
             valid_system = true;
@@ -1870,8 +2340,16 @@ void parse_incoming_payment(const char *payload) {
             return;
         }
 
-        ESP_LOGI(TAG, "Платёж от системы: %s", system->valuestring);
+        if(cJSON_IsString(trans_id) && (trans_id -> valuestring!= NULL)){
+        	snprintf(transaction_id, sizeof(transaction_id), "%s", trans_id->valuestring);
+        	ESP_LOGI(TAG, "Получен ID транзакия %s", transaction_id);
+        	send_transaction_puback();
+        }
+        else{
+        	ESP_LOGI(TAG, "неверного типа trans_id");
+        }
 
+        ESP_LOGI(TAG, "Платёж от системы: %s", system->valuestring);
         if (cJSON_IsNumber(amount)) {
             added_cash = amount->valueint;
 
@@ -1891,6 +2369,8 @@ void parse_incoming_payment(const char *payload) {
                     }
                     ESP_LOGI(TAG, "Обновлено remaining_liters: %.2f L (sold_litres=%.2f)", remaining_liters, sold_litres);
                 }
+
+                send_transaction_message_epay(added_cash);
 
                 lcd_set_menu_state(MENU_PAYMENT);
                 ESP_LOGI(TAG, "Переключение на MENU_PAYMENT (deposit_cash=%d, total_cash=%d)", deposit_cash, total_cash);
@@ -1932,7 +2412,7 @@ static void kill_task(TaskHandle_t *handle)
         *handle = NULL;
     }
 }
-//быстрое GPRS-подключение 
+
 static bool sim800l_gprs_connect(void)
 {
     char r[128];
@@ -1953,11 +2433,7 @@ static bool sim800l_gprs_connect(void)
     return true;    
 }
 
-/*****************************************************************************
- *  open_bearer() — поднимаем GPRS-контекст профиля 1
- *  ─ если что-то идёт не так — возвращаем false
- *  ─ никакие CIPCLOSE/CIPSHUT больше не трогаем: OTA-процедуре они не нужны
- *****************************************************************************/
+
 bool open_bearer(char *resp, size_t sz)
 {
     char cmd[64];
@@ -2006,100 +2482,6 @@ bool open_bearer(char *resp, size_t sz)
 }
 
 
-
-/*
-bool open_bearer(char *resp, size_t sz)
-{
-    char cmd[128];
-    
-    send_at_command("AT+CIPCLOSE", resp, sz, 5000, "CLOSE OK");
-    send_at_command("AT+CIPSHUT",  resp, sz, 5000, "SHUT OK");
-    vTaskDelay(pdMS_TO_TICKS(500));
-
-    for (int attempt = 0; attempt < 3; ++attempt)
-    {
-        ESP_LOGI(TAG, "===== Open bearer attempt %d =====", attempt + 1);
-
-        // 1) На всякий случай закрываем старый HTTP и TCP/IP стек
-        //send_at_command("AT+HTTPTERM", resp, sz, 3000, "OK");
-        send_at_command("AT+CIPCLOSE", resp, sz, 5000, "CLOSE OK");
-        send_at_command("AT+CIPSHUT",  resp, sz, 5000, "SHUT OK");
-        vTaskDelay(pdMS_TO_TICKS(500));
-
-        // 2) Escape из data mode, если надо
-        escape_data_mode();
-
-        // 3) Закрываем старый SAPBR на всякий случай
-        send_at_command("AT+SAPBR=0,1", resp, sz, 3000, "OK");
-
-		vTaskDelay(pdMS_TO_TICKS(2000));
-        // 4) CONTYPE
-        snprintf(cmd, sizeof(cmd), "AT+SAPBR=3,1,\"CONTYPE\",\"GPRS\"");
-        send_at_command(cmd, resp, sz, 3000, "OK");
-        
-        vTaskDelay(pdMS_TO_TICKS(2000));
-        // 5) APN
-        snprintf(cmd, sizeof(cmd), "AT+SAPBR=3,1,\"APN\",\"%s\"", apn);
-        send_at_command(cmd, resp, sz, 3000, "OK");
-        
-        vTaskDelay(pdMS_TO_TICKS(2000));
-
-        // 6) USER (если есть)
-        if (apn_user[0]) {
-            snprintf(cmd, sizeof(cmd), "AT+SAPBR=3,1,\"USER\",\"%s\"", apn_user);
-            send_at_command(cmd, resp, sz, 3000, "OK");
-            vTaskDelay(pdMS_TO_TICKS(2000));
-        }
-
-        // 7) PWD (если есть)
-        if (apn_pass[0]) {
-            snprintf(cmd, sizeof(cmd), "AT+SAPBR=3,1,\"PWD\",\"%s\"", apn_pass);
-            send_at_command(cmd, resp, sz, 3000, "OK");
-            vTaskDelay(pdMS_TO_TICKS(2000));
-        }
-
-        // 8) Открываем bearer
-        send_at_command("AT+SAPBR=1,1", resp, sz, 15000, "OK");
-        vTaskDelay(pdMS_TO_TICKS(2000));
-
-        // 9) Проверяем IP
-        send_at_command("AT+SAPBR=2,1", resp, sz, 3000, "+SAPBR:");
-        vTaskDelay(pdMS_TO_TICKS(2000));
-        ESP_LOGI(TAG, "SAPBR=2,1 response: %s", resp);
-
-        if (strstr(resp, ",1") && !strstr(resp, "0.0.0.0")) {
-            ESP_LOGI(TAG, "Bearer is UP ✅: %s", resp);
-            return true;
-        } else {
-            ESP_LOGW(TAG, "Bearer failed, IP is 0.0.0.0, retrying...");
-        }
-
-        vTaskDelay(pdMS_TO_TICKS(2000));  // Подожди перед ретраем
-    }
-
-    ESP_LOGE(TAG, "❌ All bearer attempts failed");
-    return false;
-}*/
-
-/*bool open_bearer(char *resp, size_t sz)
-{
-    for (int attempt = 0; attempt < 3; ++attempt)
-    {
-        send_at_command("AT+SAPBR=0,1", resp, sz, 3000, "OK");   // закрыть на всякий случай
-        send_at_command("AT+SAPBR=3,1,\"CONTYPE\",\"GPRS\"", resp, sz, 3000, "OK");
-        send_at_command("AT+SAPBR=3,1,\"APN\",\"internet\"", resp, sz, 3000, "OK");
-        send_at_command("AT+SAPBR=1,1", resp, sz, 15000, "OK");  // открыть
-
-        send_at_command("AT+SAPBR=2,1", resp, sz, 3000, "+SAPBR:");
-        if (strstr(resp, ",1") && !strstr(resp, "0.0.0.0")) {
-            ESP_LOGI(TAG, "Bearer is UP: %s", resp);
-            return true;
-        }
-        ESP_LOGW(TAG, "Bearer failed to open, attempt %d", attempt + 1);
-    }
-    return false;
-}*/
-
 void escape_data_mode(void)
 {
     uart_write_bytes(UART_PORT, "\x1A", 1);          // Ctrl-Z
@@ -2129,6 +2511,24 @@ void check_inhibit_on_boot()
 }
 
 
+void parse_transaction_error(const char *payload){
+
+	cJSON *root = cJSON_Parse(payload);
+
+	if(!root){
+		ESP_LOGE(TAG, "ошибка в парсинге JSON пакета при ошибки в транзакции");
+		return;
+	}
+
+	cJSON *error = cJSON_GetObjectItemCaseSensitive(root, "error");
+
+	if(cJSON_IsString(error) && (error ->valuestring != NULL)){
+		if(strcmp(error->valuestring, "true") == 0){
+			added_cash = 0;
+		}
+	}
+}
+
 void parse_incoming_json(const char *payload)
 {
     cJSON *root = cJSON_Parse(payload);
@@ -2151,9 +2551,12 @@ void parse_incoming_json(const char *payload)
     cJSON *start_button = cJSON_GetObjectItemCaseSensitive(root, "start_button");
     cJSON *stop_button = cJSON_GetObjectItemCaseSensitive(root, "stop_button");
     cJSON *ozon_button = cJSON_GetObjectItemCaseSensitive(root, "ozon_button");
+    cJSON *encashment_confirmed = cJSON_GetObjectItemCaseSensitive(root, "encashment_confirmed");
+    cJSON *version = cJSON_GetObjectItemCaseSensitive(root, "version");
     int pulse_to_litr = CALIBRATION_FACTOR;
     
-    
+
+
     ////////////////////////
     if(cJSON_IsString(update_firmware) && (update_firmware ->valuestring != NULL)){
 		if (strcmp(update_firmware->valuestring, "true") == 0) {
@@ -2175,12 +2578,7 @@ void parse_incoming_json(const char *payload)
 		    const TickType_t max  = pdMS_TO_TICKS(3000);
 		    TickType_t waited = 0;
 		    while (waited < max) {
-		        if (!read_task_handle &&
-		            !read_task_payment_handle &&
-		            !publish_task_handle &&
-		            !sim800l_task_handle && !terminate_lcd_task 
-		            && !terminate_dht_task && !terminate_tds_task 
-		            && !terminate_water_system_task)
+		        if (!publish_task_handle)
 		        {
 		            ESP_LOGI(TAG, "All worker tasks stopped");
 		            break;
@@ -2200,39 +2598,47 @@ void parse_incoming_json(const char *payload)
              if (tds_task_handle) { vTaskDelete(tds_task_handle); }
              if (water_system_task_handle) { vTaskDelete(water_system_task_handle); }
         }*/
-		    char resp[256]; // Буфер для ответов от модема
-		    // СНАЧАЛА выходим из режима передачи данных (если активен)
+		    /*char resp[256];
 	        escape_data_mode();
 	        vTaskDelay(pdMS_TO_TICKS(1200)); 
 
 	        ESP_LOGI(TAG, "Closing TCP socket used by MQTT...");
 	        send_at_command("AT+CIPCLOSE", resp, sizeof(resp), 5000, "CLOSE OK"); // Закрываем TCP-соединение
 	
-	        vTaskDelay(pdMS_TO_TICKS(500)); // Небольшая пауза
+	        vTaskDelay(pdMS_TO_TICKS(500));
 	
-	        vTaskDelay(pdMS_TO_TICKS(1000)); // Даем модему "подумать"
+	        vTaskDelay(pdMS_TO_TICKS(1000));
 	
-	        // --- ШАГ 3: Очистка и подготовка к OTA ---
+
 	        ESP_LOGI(TAG, "Flushing UART buffer...");
 	
 	    
 		   
-		    uart_flush(UART_PORT);
-		   /*if (!open_bearer(resp, sizeof(resp))) {
-		       ESP_LOGE(TAG, "Bearer open failed, OTA aborted");
-		       return;
-		   }*/
+		    uart_flush(UART_PORT);*/
 		
 		    ESP_LOGI(TAG, ">>> Launching OTA task …");
-		    vTaskDelay(pdMS_TO_TICKS(2000));
+		    lcd_set_menu_state(MENU_OTA_UPDATE);
+		    vTaskDelay(pdMS_TO_TICKS(1000));
 		    start_ota_update();
 
 			 
 		}
+
 			else{
 				return;
 			}    
 		}
+
+    //////////////////
+        if (cJSON_IsString(encashment_confirmed) && encashment_confirmed->valuestring != NULL) {
+            if (strcmp(encashment_confirmed->valuestring, "true") == 0) {
+            	if (reset_sum_totalcash() == ESP_OK) {
+            		ESP_LOGI(TAG, "sum_totalcash successfully reset.");
+            	} else {
+            		ESP_LOGE(TAG, "Failed to reset sum_totalcash!");
+            	}
+            }
+        }
 		
 	/////////////
     /*if(cJSON_IsString(start_button) && (start_button->valuestring != NULL)){
@@ -2315,6 +2721,9 @@ void parse_incoming_json(const char *payload)
     if (cJSON_IsNumber(sale_summ)) {
         int added_cash = sale_summ->valueint;
 
+        if(inactivity_timer){
+           xTimerReset(inactivity_timer, 0);
+        }
         if (added_cash > 0) {
 			ozon_allowed = true;
             ESP_LOGI(TAG, "Пополнение счёта на %d", added_cash);
@@ -2390,6 +2799,7 @@ void parse_incoming_json(const char *payload)
 			return;
 		}
 	}
+
 	
 	//////////////////////////////
 	if(cJSON_IsString(language) && language->valuestring != NULL){
@@ -2420,6 +2830,7 @@ void parse_incoming_json(const char *payload)
 	
 	if(cJSON_IsString(aquabox_restart) && aquabox_restart->valuestring != NULL){
 		if(strcmp(aquabox_restart->valuestring, "restart") == 0){
+			perform_soft_reset();
 			esp_restart();
 		}
 		else{
@@ -2532,6 +2943,146 @@ char *load_transaction_from_nvs() {
     return data;
 }
 
+
+
+esp_err_t add_transaction_to_queue(const char *json_data) {
+    nvs_handle_t nvs_handle;
+    esp_err_t err;
+
+    err = nvs_open(NVS_NAMESPACE1, NVS_READWRITE, &nvs_handle);
+    if (err != ESP_OK) {
+        ESP_LOGE("NVS_QUEUE", "Error opening NVS handle (%s)", esp_err_to_name(err));
+        return err;
+    }
+
+    // 1. Пытаемся прочитать существующую очередь
+    size_t queue_size = 0;
+    char *queue_data = NULL;
+    err = nvs_get_str(nvs_handle, NVS_QUEUE_KEY, NULL, &queue_size);
+
+    if (err == ESP_OK && queue_size > 1) { // queue_size > 1, т.к. минимум 1 символ + нуль-терминатор
+        queue_data = malloc(queue_size);
+        nvs_get_str(nvs_handle, NVS_QUEUE_KEY, queue_data, &queue_size);
+    } else {
+        // Очереди нет или она пуста
+        queue_size = 0;
+    }
+
+    // 2. Формируем новую строку очереди
+    size_t new_json_len = strlen(json_data);
+    // Новый размер = (старая очередь) + (\n) + (новая транзакция) + (\0)
+    size_t new_queue_size = (queue_size > 0 ? queue_size - 1 : 0) + (queue_size > 0 ? 1 : 0) + new_json_len + 1;
+    char *new_queue_data = malloc(new_queue_size);
+
+    if (queue_data) {
+        // Если очередь уже была, копируем ее, добавляем разделитель и новую транзакцию
+        snprintf(new_queue_data, new_queue_size, "%s\n%s", queue_data, json_data);
+        free(queue_data);
+    } else {
+        // Если очередь была пуста, просто копируем новую транзакцию
+        strcpy(new_queue_data, json_data);
+    }
+
+    // 3. Сохраняем новую, объединенную очередь
+    err = nvs_set_str(nvs_handle, NVS_QUEUE_KEY, new_queue_data);
+    if (err == ESP_OK) {
+        err = nvs_commit(nvs_handle);
+        ESP_LOGI("NVS_QUEUE", "Transaction added to queue.");
+    } else {
+        ESP_LOGE("NVS_QUEUE", "Failed to set new queue string!");
+    }
+
+    free(new_queue_data);
+    nvs_close(nvs_handle);
+    return err;
+}
+
+
+/**
+ * @brief Загружает ПЕРВУЮ транзакцию из очереди.
+ * @return Указатель на строку с транзакцией (нужно освободить) или NULL.
+ */
+char *load_first_transaction_from_queue() {
+    nvs_handle_t nvs_handle;
+    esp_err_t err;
+    size_t queue_size = 0;
+
+    err = nvs_open(NVS_NAMESPACE1, NVS_READONLY, &nvs_handle);
+    if (err != ESP_OK) return NULL;
+
+    // Получаем размер всей очереди
+    err = nvs_get_str(nvs_handle, NVS_QUEUE_KEY, NULL, &queue_size);
+    if (err != ESP_OK || queue_size == 0) {
+        nvs_close(nvs_handle);
+        return NULL;
+    }
+
+    char *queue_data = malloc(queue_size);
+    nvs_get_str(nvs_handle, NVS_QUEUE_KEY, queue_data, &queue_size);
+    nvs_close(nvs_handle);
+
+    // Ищем первый разделитель '\n'
+    char *newline_pos = strchr(queue_data, '\n');
+    char *transaction = NULL;
+
+    if (newline_pos != NULL) {
+        // Нашли разделитель, значит в очереди несколько транзакций
+        size_t tx_len = newline_pos - queue_data;
+        transaction = malloc(tx_len + 1);
+        strncpy(transaction, queue_data, tx_len);
+        transaction[tx_len] = '\0';
+    } else {
+        // Разделителя нет, значит в очереди только одна транзакция
+        transaction = malloc(queue_size);
+        strcpy(transaction, queue_data);
+    }
+
+    free(queue_data);
+    return transaction;
+}
+
+
+/**
+ * @brief Удаляет ПЕРВУЮ транзакцию из очереди в NVS.
+ */
+esp_err_t delete_first_transaction_from_queue() {
+    nvs_handle_t nvs_handle;
+    esp_err_t err;
+    size_t queue_size = 0;
+
+    err = nvs_open(NVS_NAMESPACE1, NVS_READWRITE, &nvs_handle);
+    if (err != ESP_OK) return err;
+
+    // Читаем всю очередь
+    err = nvs_get_str(nvs_handle, NVS_QUEUE_KEY, NULL, &queue_size);
+    if (err != ESP_OK) {
+        nvs_close(nvs_handle);
+        return err; // Очереди нет, нечего удалять
+    }
+
+    char *queue_data = malloc(queue_size);
+    nvs_get_str(nvs_handle, NVS_QUEUE_KEY, queue_data, &queue_size);
+
+    char *newline_pos = strchr(queue_data, '\n');
+
+    if (newline_pos != NULL) {
+        // Если есть еще транзакции, сохраняем "хвост" очереди
+        char *remaining_queue = newline_pos + 1;
+        err = nvs_set_str(nvs_handle, NVS_QUEUE_KEY, remaining_queue);
+    } else {
+        // Если это была последняя транзакция, просто удаляем ключ
+        err = nvs_erase_key(nvs_handle, NVS_QUEUE_KEY);
+    }
+
+    if (err == ESP_OK) {
+        err = nvs_commit(nvs_handle);
+        ESP_LOGI("NVS_QUEUE", "First transaction removed from queue.");
+    }
+
+    free(queue_data);
+    nvs_close(nvs_handle);
+    return err;
+}
 
 esp_err_t save_transaction_to_nvs(const char *json_data) {
     nvs_handle_t nvs_handle;

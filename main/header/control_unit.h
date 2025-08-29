@@ -55,6 +55,7 @@ void update_total_cash();
 void inactivity_timer_callback(TimerHandle_t xTimer);
 void update_total_cash();
 void idle_refresh_timer_callback(TimerHandle_t xTimer);
+void perform_soft_reset();
 #ifdef __cplusplus
 }
 #endif
