@@ -12,7 +12,7 @@
 #include <string.h>
 
 // --- НАСТРОЙКИ MQTT ---
-#define MQTT_BROKER_URL "mqtt://aqua-vita.xyz" //aquabox-client.uz
+#define MQTT_BROKER_URL "mqtt://aquabox-client.uz" //aqua-vita.xyz //aquabox-client.uz
 #define MQTT_USERNAME   "aqua_box"
 #define MQTT_PASSWORD   "1e[WKX30B[bK"
 #define INCOMING_MSG_QUEUE_SIZE 10 // Размер буфера сообщений

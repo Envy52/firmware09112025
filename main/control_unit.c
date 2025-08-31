@@ -25,6 +25,8 @@
 #include "bill_acceptor_ict104u.h"
 
 
+static SemaphoreHandle_t money_mutex;
+
 
 extern char date[DATE_BUFFER_SIZE];
 
@@ -478,6 +480,8 @@ bool check_debounce_per_button(volatile uint32_t *last_time) {
 
 
 static void IRAM_ATTR start_button_isr_handler(void *arg) {
+	BaseType_t xHigherPriorityTaskWoken = pdFALSE;
+
     if (!check_debounce()) return;
     
     
@@ -490,7 +494,7 @@ static void IRAM_ATTR start_button_isr_handler(void *arg) {
         return;
     }
     if(inactivity_timer){
-       xTimerReset(inactivity_timer, 0);
+       xTimerResetFromISR(inactivity_timer, 0);
     }
 
     water_event_t event = EVENT_START_PUMP;
@@ -1406,6 +1410,7 @@ void control_unit_init(void)
     ESP_ERROR_CHECK(ret);
 	inactivity_timer = xTimerCreate("InactivityTimer",pdMS_TO_TICKS(INACTIVITY_TIMEOUT_MS), pdFALSE,  NULL,inactivity_timer_callback);
 
+	money_mutex = xSemaphoreCreateMutex();
 	if (!inactivity_timer) {
 	    ESP_LOGE(TAG, "Failed to create inactivity timer");
 	} else {
