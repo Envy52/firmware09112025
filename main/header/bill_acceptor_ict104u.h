@@ -30,6 +30,7 @@ void init_uart_ict_protocol(void);
 int get_ict104u_total_bills(void);
 void get_ict104u_banknote_details(struct BanknoteCounts *details);
 void reset_ict104u_banknote_counts(void);
+void trigger_bill_acceptor_reset(void);
 
 #ifdef __cplusplus
 }

@@ -1,4 +1,102 @@
+#include "ota_update.h"
+#include "esp_log.h"
+#include "esp_ota_ops.h"
+#include "esp_http_client.h"
+#include "esp_https_ota.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include <string.h>
+#include "mbedtls/md5.h"
+#include "sim800l.h"
+#include "esp_app_desc.h"
+#include "lcd.h"
 
+#define APP_VERSION "1.0.1"
+
+static const char *TAG = "WIFI_OTA_UPDATE";
+
+#define OTA_URL_BASE    "aquabox-dev.uz" //aquabox-dev.uz //aqua-vita.xyz
+#define OTA_PORT        7000
+#define OTA_PATH        "/f/d/"
+#define OTA_KEY         "1e[WKX30B[bK"
+
+
+extern char imei[16];
+
+static void md5_hex(const char *src, char out[33])
+{
+    mbedtls_md5_context ctx;
+    unsigned char       raw[16];
+    mbedtls_md5_init(&ctx);
+    mbedtls_md5_starts(&ctx);
+    mbedtls_md5_update(&ctx, (const unsigned char*)src, strlen(src));
+    mbedtls_md5_finish(&ctx, raw);
+    mbedtls_md5_free(&ctx);
+    for (int i = 0; i < 16; ++i) sprintf(out + i * 2, "%02x", raw[i]);
+    out[32] = '\0';
+}
+
+
+static void ota_task(void *pvParameter)
+{
+    ESP_LOGI(TAG, "Запуск задачи OTA-обновления...");
+
+    char md5in[64], md5hex[33], path_full[256];
+    snprintf(md5in, sizeof(md5in), "%s%s", OTA_KEY, imei);
+    md5_hex(md5in, md5hex);
+    snprintf(path_full, sizeof(path_full), "%s?t=%.8s&i=%s", OTA_PATH, md5hex, imei);
+
+
+    char ota_url[512];
+    snprintf(ota_url, sizeof(ota_url), "http://%s:%d%s", OTA_URL_BASE, OTA_PORT, path_full);
+
+    ESP_LOGI(TAG, "Сформированный URL для скачивания прошивки: %s", ota_url);
+
+
+    esp_http_client_config_t http_config = {
+        .url = ota_url,
+        .timeout_ms = 15000,
+        .keep_alive_enable = true,
+    };
+
+    esp_https_ota_config_t ota_config = {
+        .http_config = &http_config,
+    };
+
+    esp_err_t ret = esp_https_ota(&ota_config);
+
+
+    if (ret == ESP_OK) {
+        ESP_LOGI(TAG, "ОТА обновление успешно завершено! Перезагрузка...");
+        //lcd_set_cursor(0, 0);
+        lcd_display_string_clean(1, "Firmware Successful");
+        esp_restart();
+    } else {
+        ESP_LOGE(TAG, "ОТА обновление не удалось, ошибка: %s", esp_err_to_name(ret));
+    }
+
+    ESP_LOGE(TAG, "Задача OTA завершена с ошибкой. Устройство не будет перезагружено.");
+    vTaskDelete(NULL);
+}
+
+esp_err_t start_ota_update(void) {
+    BaseType_t ret = xTaskCreate(&ota_task, "ota_task", 8192, NULL, 5, NULL);
+
+    if (ret != pdPASS) {
+        ESP_LOGE(TAG, "Не удалось создать задачу OTA");
+        return ESP_FAIL;
+    }
+
+    ESP_LOGI(TAG, "Задача OTA успешно создана.");
+    return ESP_OK;
+}
+
+
+
+
+
+//Обновления по SIM800L
+/*
 #include "ota_update.h"
 #include "sim800l.h"
 #include "mbedtls/md5.h"
@@ -7,10 +105,10 @@
 #include "esp_log.h"
 #include <string.h>
 #include <stdlib.h>
-#include <limits.h> // для SIZE_MAX
+#include <limits.h>
 
 #define TAG             "OTA_UPDATE"
-#define OTA_URL_BASE    "185.196.213.234"
+#define OTA_URL_BASE    "aquabox-dev.uz"
 #define OTA_PORT        7000
 #define OTA_PATH        "/f/d/"
 #define OTA_KEY         "1e[WKX30B[bK"
@@ -88,7 +186,7 @@ static void ota_task(void *arg)
         uart_read_bytes(UART_PORT, (uint8_t*)resp, sizeof(resp)-1, pdMS_TO_TICKS(5000));
         ESP_LOGI(TAG, "Request sent. Listening for response stream...");
 
-        /* 3. Потоковое чтение и запись */
+         3. Потоковое чтение и запись
         uint8_t read_buf[READ_BUFF_SIZE];
         esp_ota_handle_t h = 0;
         const esp_partition_t *part = esp_ota_get_next_update_partition(NULL);
@@ -208,6 +306,7 @@ void start_ota_update(void)
 {
     xTaskCreatePinnedToCore(ota_task, "ota_hybrid_task", 16 * 1024, NULL, configMAX_PRIORITIES - 1, NULL, 1);
 }
+*/
 
 
 

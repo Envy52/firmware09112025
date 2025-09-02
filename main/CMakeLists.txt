@@ -11,6 +11,9 @@ idf_component_register(
          tds.c
          control_unit.c
 	 bill_acceptor_ict104u.c
+	 mqtt_manager.c
+	 wifi_connect.c
+	 sim7600.c
     INCLUDE_DIRS header src include 
     REQUIRES 
     # 
