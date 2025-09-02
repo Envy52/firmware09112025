@@ -17,9 +17,9 @@
 #include "freertos/semphr.h"
 #include "bill_acceptor_ict104u.h"
 #include "header/mqtt_manager.h"
-
 #include "esp_system.h"
 
+extern QueueHandle_t event_queue;
 
 
 #define QUEUE_NAMESPACE "tx_queue"
@@ -2648,10 +2648,10 @@ void parse_incoming_json(const char *payload)
         }
 		
 	/////////////
-    /*if(cJSON_IsString(start_button) && (start_button->valuestring != NULL)){
+    if(cJSON_IsString(start_button) && (start_button->valuestring != NULL)){
 		if(strcmp(start_button->valuestring, "true") == 0){
 			water_event_t event = EVENT_START_PUMP;
-    		xQueueSendFromISR(event_queue, &event, NULL);
+    		xQueueSend(event_queue, &event, NULL);
     	}
 		else{
 			return;
@@ -2663,7 +2663,7 @@ void parse_incoming_json(const char *payload)
 	if(cJSON_IsString(stop_button) && (stop_button->valuestring != NULL)){
 		if(strcmp(stop_button->valuestring, "true") == 0){
 			water_event_t event = EVENT_STOP_PUMP;
-    		xQueueSendFromISR(event_queue, &event, NULL);
+    		xQueueSend(event_queue, &event, NULL);
     	}
 		else{
 			return;
@@ -2673,12 +2673,12 @@ void parse_incoming_json(const char *payload)
     if(cJSON_IsString(ozon_button) && (ozon_button->valuestring != NULL)){
 		if(strcmp(ozon_button->valuestring, "true") == 0){
 			water_event_t event = EVENT_OZON_START;
-			xQueueSendFromISR(event_queue, &event, NULL);
+			xQueueSend(event_queue, &event, NULL);
 		}
 		else{
 			return;
 		}    
-    }*/
+    }
     
     /////////////////////
     if (cJSON_IsString(price_item) && (price_item->valuestring != NULL)) {
@@ -2949,175 +2949,9 @@ char *load_transaction_from_nvs() {
     nvs_close(nvs_handle);
     return data;
 }
-/**
- * @brief Добавляет транзакцию в очередь.
- *
- * Эта функция атомарно добавляет новую транзакцию в следующий свободный слот
- * и сдвигает указатель "хвоста" (tail).
- *
- * @param json_data Строка с JSON-транзакцией.
- * @return ESP_OK в случае успеха, иначе код ошибки.
- */
-esp_err_t add_transaction_to_queue(const char *json_data) {
-    nvs_handle_t handle;
-    esp_err_t err;
-
-    err = nvs_open(QUEUE_NAMESPACE, NVS_READWRITE, &handle);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Ошибка открытия NVS для очереди (%s)", esp_err_to_name(err));
-        return err;
-    }
-
-    // 1. Читаем текущие указатели головы и хвоста
-    uint32_t head_index = 0, tail_index = 0;
-    nvs_get_u32(handle, "q_head", &head_index); // Если нет, вернет 0
-    nvs_get_u32(handle, "q_tail", &tail_index); // Если нет, вернет 0
-
-    // 2. Проверяем, не заполнена ли очередь
-    uint32_t next_tail_index = (tail_index + 1) % MAX_QUEUE_SLOTS;
-    if (next_tail_index == head_index) {
-        ESP_LOGE(TAG, "Очередь транзакций переполнена! Невозможно добавить новую.");
-        nvs_close(handle);
-        return ESP_ERR_NVS_NOT_ENOUGH_SPACE;
-    }
-
-    // 3. Формируем ключ для нового слота и сохраняем транзакцию
-    char slot_key[10];
-    snprintf(slot_key, sizeof(slot_key), "tx_%lu", tail_index);
-    err = nvs_set_str(handle, slot_key, json_data);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Не удалось записать транзакцию в слот %s (%s)", slot_key, esp_err_to_name(err));
-        nvs_close(handle);
-        return err;
-    }
-
-    // 4. Обновляем указатель хвоста
-    err = nvs_set_u32(handle, "q_tail", next_tail_index);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Не удалось обновить указатель хвоста очереди (%s)", esp_err_to_name(err));
-        nvs_close(handle);
-        return err;
-    }
-
-    // 5. Подтверждаем все изменения
-    err = nvs_commit(handle);
-    nvs_close(handle);
-
-    if (err == ESP_OK) {
-        ESP_LOGI(TAG, "Транзакция успешно добавлена в очередь в слот %lu", tail_index);
-    }
-
-    return err;
-}
-
-/**
- * @brief Загружает ПЕРВУЮ транзакцию из очереди.
- *
- * @return Указатель на строку с транзакцией (нужно освободить с помощью free!) или NULL, если очередь пуста.
- */
-char *load_first_transaction_from_queue() {
-    nvs_handle_t handle;
-    esp_err_t err;
-
-    err = nvs_open(QUEUE_NAMESPACE, NVS_READONLY, &handle);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Ошибка открытия NVS для чтения очереди (%s)", esp_err_to_name(err));
-        return NULL;
-    }
-
-    // 1. Читаем указатели
-    uint32_t head_index = 0, tail_index = 0;
-    nvs_get_u32(handle, "q_head", &head_index);
-    nvs_get_u32(handle, "q_tail", &tail_index);
-
-    // 2. Проверяем, пуста ли очередь
-    if (head_index == tail_index) {
-        nvs_close(handle);
-        return NULL; // Очередь пуста
-    }
-
-    // 3. Формируем ключ и получаем размер транзакции
-    char slot_key[10];
-    snprintf(slot_key, sizeof(slot_key), "tx_%lu", head_index);
-
-    size_t required_size = 0;
-    err = nvs_get_str(handle, slot_key, NULL, &required_size);
-    if (err != ESP_OK || required_size == 0) {
-        ESP_LOGE(TAG, "Не удалось получить размер транзакции в слоте %s (%s)", slot_key, esp_err_to_name(err));
-        nvs_close(handle);
-        return NULL;
-    }
-
-    // 4. Выделяем память и читаем транзакцию
-    char *transaction_data = (char *)malloc(required_size);
-    if (!transaction_data) {
-        ESP_LOGE(TAG, "Не удалось выделить память для транзакции");
-        nvs_close(handle);
-        return NULL;
-    }
-
-    err = nvs_get_str(handle, slot_key, transaction_data, &required_size);
-    nvs_close(handle);
-
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Не удалось прочитать данные транзакции из слота %s (%s)", slot_key, esp_err_to_name(err));
-        free(transaction_data);
-        return NULL;
-    }
-
-    ESP_LOGI(TAG, "Загружена транзакция из слота %lu", head_index);
-    return transaction_data;
-}
-
-/**
- * @brief Удаляет ПЕРВУЮ транзакцию из очереди.
- *
- * Эта функция просто сдвигает указатель "головы" (head), что является
- * быстрой и атомарной операцией. Сами данные из слота не удаляются,
- * они будут перезаписаны, когда очередь сделает круг.
- *
- * @return ESP_OK в случае успеха, иначе код ошибки.
- */
-esp_err_t delete_first_transaction_from_queue() {
-    nvs_handle_t handle;
-    esp_err_t err;
-
-    err = nvs_open(QUEUE_NAMESPACE, NVS_READWRITE, &handle);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Ошибка открытия NVS для удаления из очереди (%s)", esp_err_to_name(err));
-        return err;
-    }
-
-    uint32_t head_index = 0, tail_index = 0;
-    nvs_get_u32(handle, "q_head", &head_index);
-    nvs_get_u32(handle, "q_tail", &tail_index);
-
-    // Проверяем, есть ли что удалять
-    if (head_index == tail_index) {
-        ESP_LOGW(TAG, "Попытка удаления из пустой очереди.");
-        nvs_close(handle);
-        return ESP_OK;
-    }
-
-    // Просто сдвигаем указатель головы на следующий элемент
-    uint32_t next_head_index = (head_index + 1) % MAX_QUEUE_SLOTS;
-    err = nvs_set_u32(handle, "q_head", next_head_index);
-
-    if (err == ESP_OK) {
-        err = nvs_commit(handle);
-        if (err == ESP_OK) {
-            ESP_LOGI(TAG, "Транзакция из слота %lu удалена (указатель головы сдвинут на %lu)", head_index, next_head_index);
-        }
-    }
-
-    nvs_close(handle);
-    return err;
-}
 
 
-// --- КОНЕЦ НОВОГО КОДА ОЧЕРЕДИ ---
 
-/*
 esp_err_t add_transaction_to_queue(const char *json_data) {
     nvs_handle_t nvs_handle;
     esp_err_t err;
@@ -3171,10 +3005,10 @@ esp_err_t add_transaction_to_queue(const char *json_data) {
 }
 
 
-*
+/**
  * @brief Загружает ПЕРВУЮ транзакцию из очереди.
  * @return Указатель на строку с транзакцией (нужно освободить) или NULL.
-
+ */
 char *load_first_transaction_from_queue() {
     nvs_handle_t nvs_handle;
     esp_err_t err;
@@ -3215,9 +3049,9 @@ char *load_first_transaction_from_queue() {
 }
 
 
-*
+/**
  * @brief Удаляет ПЕРВУЮ транзакцию из очереди в NVS.
-
+ */
 esp_err_t delete_first_transaction_from_queue() {
     nvs_handle_t nvs_handle;
     esp_err_t err;
@@ -3255,7 +3089,7 @@ esp_err_t delete_first_transaction_from_queue() {
     free(queue_data);
     nvs_close(nvs_handle);
     return err;
-}*/
+}
 
 esp_err_t save_transaction_to_nvs(const char *json_data) {
     nvs_handle_t nvs_handle;

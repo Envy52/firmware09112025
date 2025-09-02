@@ -107,8 +107,8 @@ static const char *TAG = "CONTROL_UNIT";
 #define PCNT_HIGH_LIMIT  30000
 #define PCNT_LOW_LIMIT   -30000
 static pcnt_unit_handle_t flow_pcnt_unit = NULL;
-static QueueHandle_t event_queue = NULL;
-typedef enum {
+QueueHandle_t event_queue = NULL;
+/*typedef enum {
     EVENT_START_PUMP,
     EVENT_STOP_PUMP,
     EVENT_OZON_START,
@@ -118,7 +118,7 @@ typedef enum {
     EVENT_OTA_UPDATE,
     EVENT_BILL_INSERTED,
     EVENT_RESET_ATM
-} water_event_t;
+} water_event_t;*/
 bool ozon_allowed = false;
 static void IRAM_ATTR flow_sensor_isr_handler(void *arg) {
 	
