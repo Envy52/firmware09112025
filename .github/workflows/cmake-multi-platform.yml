@@ -36,7 +36,9 @@ jobs:
 
       # 4. Сборка проекта
       - name: Build the firmware
-        run: idf.py build
+        run: |
+            . /opt/esp-idf-v5.3.1/export.sh
+            idf.py build
 
       # 5. Отправка прошивки на бэкенд
       - name: Upload Firmware to Backend
