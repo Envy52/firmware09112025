@@ -18,7 +18,7 @@ extern "C" {
 #include "freertos/task.h"
 
 
-void start_ota_update(void);
+esp_err_t start_ota_update(void);
 
 
 #ifdef __cplusplus

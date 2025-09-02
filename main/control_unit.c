@@ -25,6 +25,8 @@
 #include "bill_acceptor_ict104u.h"
 
 
+static SemaphoreHandle_t money_mutex;
+
 
 extern char date[DATE_BUFFER_SIZE];
 
@@ -34,7 +36,7 @@ extern QueueHandle_t mqttQueuePayment;
 extern TaskHandle_t water_system_task_handle;
 extern volatile bool terminate_water_system_task;
 
-#define INACTIVITY_TIMEOUT_MS 120000  
+#define INACTIVITY_TIMEOUT_MS 120000
 #define FINAL_WARNING_TIME_MS 10000  
 int32_t last_pulse_count = 0;
 
@@ -105,8 +107,8 @@ static const char *TAG = "CONTROL_UNIT";
 #define PCNT_HIGH_LIMIT  30000
 #define PCNT_LOW_LIMIT   -30000
 static pcnt_unit_handle_t flow_pcnt_unit = NULL;
-static QueueHandle_t event_queue = NULL;
-typedef enum {
+QueueHandle_t event_queue = NULL;
+/*typedef enum {
     EVENT_START_PUMP,
     EVENT_STOP_PUMP,
     EVENT_OZON_START,
@@ -116,7 +118,7 @@ typedef enum {
     EVENT_OTA_UPDATE,
     EVENT_BILL_INSERTED,
     EVENT_RESET_ATM
-} water_event_t;
+} water_event_t;*/
 bool ozon_allowed = false;
 static void IRAM_ATTR flow_sensor_isr_handler(void *arg) {
 	
@@ -167,7 +169,7 @@ static void payment_refresh_callback(TimerHandle_t xTimer)
         //vTaskDelay(pdMS_TO_TICKS(100)); 
         lcd_set_menu_state(MENU_PAYMENT);
         //menu_display();
-        xTimerStart(payment_refresh_timer, 0); // перезапуск
+        xTimerStart(payment_refresh_timer, 0);
         
     }
 }
@@ -184,6 +186,7 @@ void idle_refresh_timer_callback(TimerHandle_t xTimer) {
 
 
 
+/*
 static void final_warning_task(void *arg) {
     while (1) {
         if (final_warning_triggered) {
@@ -198,22 +201,27 @@ static void final_warning_task(void *arg) {
                 total_cash = 0;
                 remaining_liters = 0.0f;
                 sold_litres = 0.0f;
+                perform_soft_reset();
                 lcd_set_menu_state(MENU_IDLE);
-                esp_restart();
+                //esp_restart();
             } else {
                 ESP_LOGI(TAG, "User resumed activity. Skipping reset.");
             }
         }
 
-        vTaskDelay(pdMS_TO_TICKS(500));  // Опрос каждые 0.5 сек
+        vTaskDelay(pdMS_TO_TICKS(500));
     }
 }
+*/
 
 
 float dispensed_liters = 0.0f; 
 void update_total_cash()
 {
     int coins = coin_counter_get_total();
+    //Pulse
+    //int banknotes = bill_counter_get_total();
+    //ICT104U
     int banknotes = get_ict104u_total_bills();
     //bill_counter_get_total();
     new_total = coins + banknotes;
@@ -261,7 +269,7 @@ void reset_transaction_state()
 {
     ESP_LOGI(TAG, "Resetting transaction variables and hardware counters...");
 
-    // Сброс переменных состояния
+    reset_transaction_sent_flag();
     pump_running = false;
     sessionEnded = true;
     new_total = 0;
@@ -276,6 +284,8 @@ void reset_transaction_state()
     last_pulse_count = 0;
 
     coin_counter_reset();
+    reset_ict104u_banknote_counts();
+    //bill_counter_reset();
     //bill_counter_reset();
 
 
@@ -304,6 +314,10 @@ void perform_soft_reset()
     
     reset_transaction_state(); 
 
+    // ! ВАЖНО: Вызываем сброс конечного автомата купюроприёмника
+       ESP_LOGI(TAG, "Triggering bill acceptor state machine reset...");
+       trigger_bill_acceptor_reset();
+
     ESP_LOGI(TAG, "Resetting UI state...");
     pump_running = false;
     ozon_blocking = false;
@@ -319,6 +333,34 @@ void perform_soft_reset()
 
     ESP_LOGI(TAG, "✅ Soft reset complete. System is ready for a new user.");
 }
+
+static void final_warning_task(void *arg) {
+    while (1) {
+        if (final_warning_triggered) {
+            final_warning_triggered = false;
+
+            ESP_LOGW(TAG, "Showing final warning screen...");
+            lcd_set_menu_state(MENU_WARNING);
+            vTaskDelay(pdMS_TO_TICKS(FINAL_WARNING_TIME_MS));
+
+            if (!pump_running) {
+                ESP_LOGW(TAG, "No response from user. Resetting values and restarting.");
+                /*total_cash = 0;
+                remaining_liters = 0.0f;
+                sold_litres = 0.0f;*/
+                send_transaction_message_once();
+                perform_soft_reset();
+                lcd_set_menu_state(MENU_IDLE);
+                //esp_restart();
+            } else {
+                ESP_LOGI(TAG, "User resumed activity. Skipping reset.");
+            }
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(500));
+    }
+}
+
 
 
 /*
@@ -389,7 +431,7 @@ void ozon_timer_callback(TimerHandle_t xTimer)
     } else {
 		xTimerStop(ozon_timer, 0);
         ozon_blocking = false;
-        lcd_display_string_clean(3, "Ozon finished");
+        //lcd_display_string_clean(3, "Ozon finished");
         lcd_display_string_clean(3, "");
         gpio_set_level(OZON_PIN, 0);
         ozon_active = false;
@@ -438,6 +480,8 @@ bool check_debounce_per_button(volatile uint32_t *last_time) {
 
 
 static void IRAM_ATTR start_button_isr_handler(void *arg) {
+	BaseType_t xHigherPriorityTaskWoken = pdFALSE;
+
     if (!check_debounce()) return;
     
     
@@ -448,6 +492,9 @@ static void IRAM_ATTR start_button_isr_handler(void *arg) {
     
     if (pump_running == true && ozon_blocking == true) {
         return;
+    }
+    if(inactivity_timer){
+       xTimerResetFromISR(inactivity_timer, 0);
     }
 
     water_event_t event = EVENT_START_PUMP;
@@ -515,8 +562,19 @@ static void start_inactivity_display_timer(void)
     xTimerStart(inactivity_display_timer, 0);
 }
 
+static void IRAM_ATTR ozon_button_isr_handler(void *arg){
+    if(!check_debounce()) return;
 
-static void IRAM_ATTR ozon_button_isr_handler(void *arg) {
+    if(last_sent_event == EVENT_OZON_START) return;
+    last_sent_event = EVENT_OZON_START;
+    if(inactivity_timer){
+        xTimerReset(inactivity_timer, 0);
+    }
+
+    water_event_t event = EVENT_OZON_START;
+    xQueueSendFromISR(event_queue, &event, NULL);
+}
+/*static void IRAM_ATTR ozon_button_isr_handler(void *arg) {
     if (!check_debounce()) return;
     
     if (last_sent_event == EVENT_OZON_START) return;
@@ -546,7 +604,7 @@ static void IRAM_ATTR ozon_button_isr_handler(void *arg) {
     if (xHigherPriorityTaskWoken) {
         portYIELD_FROM_ISR();
     }
-}
+}*/
 
 
 /*static void IRAM_ATTR ozon_button_isr_handler(void *arg) {
@@ -896,7 +954,6 @@ void check_registration()
 {
     bool registered = load_register_state();
     
-    // Загружаем IMEI (из памяти или с SIM800L)
     load_or_fetch_imei();
     
     if (strlen(global_imei) == 0) {
@@ -904,7 +961,7 @@ void check_registration()
         registered = false;
     }
 
-    // Если устройство было зарегистрировано, но IMEI изменился — сброс регистрации
+
     char stored_imei[IMEI_MAX_LEN] = {0};
     bool have_stored_imei = load_imei_from_nvs(stored_imei, sizeof(stored_imei));
     if (registered && have_stored_imei && strcmp(stored_imei, global_imei) != 0) {
@@ -913,13 +970,13 @@ void check_registration()
         registered = false;
     }
 
-    // Если не зарегистрировано, показываем меню регистрации
+
     if (!registered) {
         lcd_set_menu_state(MENU_INIT);
         vTaskDelay(pdMS_TO_TICKS(15000));
 
         lcd_set_menu_state(MENU_REGISTER);
-        vTaskDelay(pdMS_TO_TICKS(15000)); // Ожидание регистрации
+        vTaskDelay(pdMS_TO_TICKS(15000));
 
         save_register_state(true);
         save_imei_to_nvs(global_imei);
@@ -998,7 +1055,7 @@ static void water_system_task(void *arg) {
 				
 				        ESP_LOGI(TAG, "✅ Performing encashment...");
 				        lcd_set_menu_state(MENU_INCASHMENT);
-				        send_encashment_message();
+				        send_encashments_message_once();
 				
 				        total_cash = 0;
 				        new_total = 0;
@@ -1007,11 +1064,11 @@ static void water_system_task(void *arg) {
 				
 				
 				        vTaskDelay(pdMS_TO_TICKS(20000));
-				        if (reset_sum_totalcash() == ESP_OK) {
+				        /*if (reset_sum_totalcash() == ESP_OK) {
 				            ESP_LOGI(TAG, "sum_totalcash successfully reset.");
 				        } else {
 				            ESP_LOGE(TAG, "Failed to reset sum_totalcash!");
-				        }
+				        }*/
 				        lcd_set_menu_state(MENU_IDLE);
 				    }
 				    break;
@@ -1056,7 +1113,35 @@ static void water_system_task(void *arg) {
                     ESP_LOGI(TAG, "Pump stopped");
                     break;
                     
-                    case EVENT_OZON_START:
+                case EVENT_OZON_START:
+                	if (ozon_allowed && total_cash > 0 && !ozon_active) {
+                		if (ozon_timer != NULL) {
+                			ozon_time_remaining = 10;
+                			if (xTimerIsTimerActive(ozon_timer)) {
+                				xTimerReset(ozon_timer, 0);
+                			} else {
+                				xTimerStart(ozon_timer, 0);
+                			}
+                			}
+                            if(inactivity_timer){
+                               xTimerReset(inactivity_timer, 0);
+                             }
+
+                				ozon_allowed = false;
+                				ozon_active = true;
+                				ozon_blocking = true;
+                				previous_menu_state = current_menu_state;
+
+                				gpio_set_level(OZON_PIN, 1);
+                				lcd_set_menu_state(MENU_OZON);
+                				lcd_display_message_ozon();
+                				ESP_LOGI(TAG, "Ozon started");
+                				} else {
+                					ESP_LOGI(TAG, "Ozon already active or not allowed");
+                				}
+                				break;
+
+                    /*case EVENT_OZON_START:
 					    if (ozon_allowed && total_cash > 0 && !ozon_active) {
 							if (ozon_timer != NULL) {
 							    ozon_time_remaining = 10; 
@@ -1081,7 +1166,7 @@ static void water_system_task(void *arg) {
 					    } else {
 					        ESP_LOGI(TAG, "Ozon already active or not allowed");
 					    }
-					    break;
+					    break;*/
 
                    /*case EVENT_OZON_START:
 				    if (ozon_allowed && total_cash > 0 && !ozon_active) {
@@ -1223,16 +1308,15 @@ static void water_system_task(void *arg) {
                     gpio_set_level(PUMP_PIN, 0);
                     pump_running = false; 
                     lcd_show_zero_cash();
-                    total_cash = 0;
                     vTaskDelay(pdMS_TO_TICKS(500));
+                    //send_transaction_message_once();
     				if (!sessionEnded) {
-        				new_total = 0;
-        				sold_litres = 0;
         				lcd_clear();
         				vTaskDelay(pdMS_TO_TICKS(100));
         				lcd_set_menu_state(MENU_FILL);
         				vTaskDelay(pdMS_TO_TICKS(5000));
         				
+        				send_transaction_message_once();
         				lcd_set_menu_state(MENU_THANK);
         				vTaskDelay(pdMS_TO_TICKS(3000));
         				
@@ -1325,10 +1409,11 @@ void control_unit_init(void)
     ESP_ERROR_CHECK(ret);
 	inactivity_timer = xTimerCreate("InactivityTimer",pdMS_TO_TICKS(INACTIVITY_TIMEOUT_MS), pdFALSE,  NULL,inactivity_timer_callback);
 
+	money_mutex = xSemaphoreCreateMutex();
 	if (!inactivity_timer) {
 	    ESP_LOGE(TAG, "Failed to create inactivity timer");
 	} else {
-	    xTimerStart(inactivity_timer, 0);  // Запускаем таймер при старте
+	    xTimerStart(inactivity_timer, 0);
 	}
 	payment_refresh_timer = xTimerCreate("PaymentRefreshTimer", pdMS_TO_TICKS(1000), pdTRUE, NULL, payment_refresh_callback);
 	//idle_refresh_timer = xTimerCreate("IdleRefreshTimer", pdMS_TO_TICKS(3000), pdTRUE, NULL, idle_refresh_timer_callback);
@@ -1394,7 +1479,7 @@ void control_unit_init(void)
     }
 
     xTaskCreate(water_system_task, "water_system_task", 15000, NULL, 15, &water_system_task_handle);
-    xTaskCreate(final_warning_task, "final_warning_task", 2048, NULL, 4, &warning_task_handle);
+    xTaskCreate(final_warning_task, "final_warning_task", 6000, NULL, 4, &warning_task_handle);
 
 
     ESP_LOGI(TAG, "Control unit initialized");

@@ -41,6 +41,7 @@ esp_err_t save_transaction_to_nvs(const char *json_data);
 esp_err_t delete_transaction_from_nvs();
 bool mqtt_subscribe(const char *topic);
 bool sim800l_init(void);
+void reset_transaction_sent_flag(void);
 bool mqtt_connect(void);
 bool mqtt_publish(const char *topic, const char *payload);
 void mqtt_read_and_log_status(void);
@@ -87,7 +88,11 @@ void load_apn_from_nvs();
 void save_apn_to_nvs(const char* a, const char* u, const char* p);
 void parse_incoming_payment(const char *payload) ;
 char *load_transaction_from_nvs();
-	
+esp_err_t add_transaction_to_queue(const char *json_data);
+char *load_first_transaction_from_queue();
+esp_err_t delete_first_transaction_from_queue();
+void parse_transaction_error(const char *payload);
+bool sim800l_get_imei_and_shutdown(char* imei_buffer, size_t buffer_size);
 
 
 extern char imei[16];
