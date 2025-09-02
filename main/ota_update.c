@@ -15,7 +15,7 @@
 
 static const char *TAG = "WIFI_OTA_UPDATE";
 
-#define OTA_URL_BASE    "aqua-vita.xyz"
+#define OTA_URL_BASE    "aquabox-dev.uz" //aquabox-dev.uz //aqua-vita.xyz
 #define OTA_PORT        7000
 #define OTA_PATH        "/f/d/"
 #define OTA_KEY         "1e[WKX30B[bK"

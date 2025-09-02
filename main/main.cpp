@@ -960,14 +960,13 @@ void WIFI_task(void *pvParameters)
 
             case STATE_WIFI_CONNECT: {
                 ESP_LOGI(TAG, "FSM: Запуск процесса подключения к Wi-Fi и ожидание IP...");
-                wifi_start_connecting(); // Запускаем процесс подключения Wi-Fi
+                wifi_start_connecting();
 
-                // Ждем либо успешного подключения, либо слишком много неудачных попыток
                 EventBits_t bits = xEventGroupWaitBits(wifi_event_group,
                                                        WIFI_CONNECTED_BIT | WIFI_FAIL_BIT,
-                                                       pdTRUE, // Сбросить биты после чтения
-                                                       pdFALSE, // Не дожидаться, пока оба бита будут установлены
-                                                       portMAX_DELAY); // Ждать бесконечно
+                                                       pdTRUE,
+                                                       pdFALSE,
+                                                       portMAX_DELAY);
 
                 if (bits & WIFI_CONNECTED_BIT) {
                     ESP_LOGI(TAG, "FSM: Wi-Fi успешно подключен.");
@@ -975,10 +974,8 @@ void WIFI_task(void *pvParameters)
                     state = STATE_MQTT_CONNECT;
                 } else if (bits & WIFI_FAIL_BIT) {
                     ESP_LOGE(TAG, "FSM: Не удалось подключиться к Wi-Fi после многих попыток.");
-                    // Здесь мы не увеличиваем retry_count, так как обработчик событий Wi-Fi уже управляет этим.
-                    // Мы просто снова пытаемся установить соединение, если FSM возвращается в это состояние.
                     state_before_retry = STATE_WIFI_CONNECT;
-                    state = STATE_WAIT_AND_RETRY; // Переходим к ожиданию и повторной попытке
+                    state = STATE_WAIT_AND_RETRY;
                 }
                 break;
 
@@ -1104,7 +1101,7 @@ void WIFI_task(void *pvParameters)
                                     mqtt_manager_stop();
 
                                     state = is_wifi_connected() ? STATE_MQTT_CONNECT : STATE_WIFI_CONNECT;
-                                    break; // Выход из while(true) для перехода в новое состояние FSM.
+                                    break;
                                 }
                             }
                             break;
@@ -1113,7 +1110,8 @@ void WIFI_task(void *pvParameters)
             case STATE_FAILURE: {
                 ESP_LOGE(TAG, "--- Сетевая инициализация провалена. Перезагрузка устройства через 10 секунд. ---");
                 vTaskDelay(pdMS_TO_TICKS(10000));
-                esp_restart();
+                state = STATE_START;
+                //esp_restart();
                 break;
 
             }
