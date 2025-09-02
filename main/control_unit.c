@@ -954,7 +954,6 @@ void check_registration()
 {
     bool registered = load_register_state();
     
-    // Загружаем IMEI (из памяти или с SIM800L)
     load_or_fetch_imei();
     
     if (strlen(global_imei) == 0) {
@@ -962,7 +961,7 @@ void check_registration()
         registered = false;
     }
 
-    // Если устройство было зарегистрировано, но IMEI изменился — сброс регистрации
+
     char stored_imei[IMEI_MAX_LEN] = {0};
     bool have_stored_imei = load_imei_from_nvs(stored_imei, sizeof(stored_imei));
     if (registered && have_stored_imei && strcmp(stored_imei, global_imei) != 0) {
@@ -971,13 +970,13 @@ void check_registration()
         registered = false;
     }
 
-    // Если не зарегистрировано, показываем меню регистрации
+
     if (!registered) {
         lcd_set_menu_state(MENU_INIT);
         vTaskDelay(pdMS_TO_TICKS(15000));
 
         lcd_set_menu_state(MENU_REGISTER);
-        vTaskDelay(pdMS_TO_TICKS(15000)); // Ожидание регистрации
+        vTaskDelay(pdMS_TO_TICKS(15000));
 
         save_register_state(true);
         save_imei_to_nvs(global_imei);
@@ -1480,7 +1479,7 @@ void control_unit_init(void)
     }
 
     xTaskCreate(water_system_task, "water_system_task", 15000, NULL, 15, &water_system_task_handle);
-    xTaskCreate(final_warning_task, "final_warning_task", 2048, NULL, 4, &warning_task_handle);
+    xTaskCreate(final_warning_task, "final_warning_task", 6000, NULL, 4, &warning_task_handle);
 
 
     ESP_LOGI(TAG, "Control unit initialized");

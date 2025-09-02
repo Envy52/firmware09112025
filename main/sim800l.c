@@ -2790,7 +2790,7 @@ void parse_incoming_json(const char *payload)
 	///////////////////////////////
 	if(cJSON_IsString(encashment) && encashment->valuestring != NULL){
 		if(strcmp(encashment->valuestring, "true") == 0){
-			reset_sum_totalcash();
+			//reset_sum_totalcash();
 			lcd_set_menu_state(MENU_INCASHMENT);
 			vTaskDelay(pdMS_TO_TICKS(2000));
 			lcd_set_menu_state(MENU_IDLE);

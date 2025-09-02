@@ -27,6 +27,7 @@
 #include "mqtt_manager.h"
 #include "esp_netif.h"
 #include "esp_event.h"
+#include <string.h>
 
 
 extern EventGroupHandle_t wifi_event_group; // Объявляем, что группа событий существует
@@ -178,6 +179,13 @@ int status_atm = 1;
 char status[100] = "";
 
 extern "C" void update_total_cash();
+
+
+void uart_parse_uart(void *pvParameter){
+
+
+}
+
 
 void LCD_Task(void *pvParameter) {
 	int minutes_of_updates = 0;
@@ -347,40 +355,65 @@ void publish_task(void *pvParameter)
 			strcpy(status, "none");
 		}
 
-
-		//esp_task_wdt_reset();
         const TickType_t publishDelayMs = 15000;
         
-                if (wifi_mqtt_is_connected()) {
+        if (wifi_mqtt_is_connected()) {
+            char *pending_tx = load_first_transaction_from_queue();
+            if (pending_tx) {
+                ESP_LOGI(TAG, "Найдена транзакция в очереди, попытка отправки #%d: %s", pending_tx_retry_count + 1, pending_tx);
+                const char *publish_topic;
+
+                if (strstr(pending_tx, "\"aquabox\"") != NULL) {
+                    publish_topic = MQTT_TRANSACTION_TOPIC;
+                } else {
+                    publish_topic = MQTT_ENCASHMENT_TOPIC;
+                }
+
+                ESP_LOGI(TAG, "Сообщение определено для топика: %s", publish_topic);
+                if (wifi_mqtt_publish(publish_topic, pending_tx, 0) == ESP_OK) {
+                    ESP_LOGI(TAG, "Сообщение успешно отправлено. Удаляем из очереди.");
+                    delete_first_transaction_from_queue();
+                    pending_tx_retry_count = 0;
+                } else {
+                    pending_tx_retry_count++;
+                    ESP_LOGE(TAG, "Не удалось отправить сообщение. Количество попыток: %d.", pending_tx_retry_count);
+
+                    if (pending_tx_retry_count >= 1) {
+                         ESP_LOGE(TAG, "Сообщение удалено из очереди после %d неудачных попыток", pending_tx_retry_count);
+                         delete_first_transaction_from_queue();
+                         pending_tx_retry_count = 0;
+                    }
+                }
+
+                free(pending_tx);
+                vTaskDelay(pdMS_TO_TICKS(2000));
+            }
+        }
+                /*if (wifi_mqtt_is_connected()) {
                     char *pending_tx = load_first_transaction_from_queue();
                     if (pending_tx) {
                         ESP_LOGI(TAG, "Найдена транзакция, попытка отправки #%d: %s", pending_tx_retry_count + 1, pending_tx);
 
-                        // Пытаемся опубликовать
                         if (wifi_mqtt_publish(MQTT_TRANSACTION_TOPIC, pending_tx, 0) == ESP_OK) {
-                            // УСПЕХ!
+
                             ESP_LOGI(TAG, "Транзакция успешно отправлена. Удаляем из очереди.");
                             delete_first_transaction_from_queue();
                             pending_tx_retry_count = 0;
                         } else {
-                            // НЕУДАЧА!
                             pending_tx_retry_count++;
                             ESP_LOGE(TAG, "Не удалось отправить транзакцию. Количество попыток: %d.", pending_tx_retry_count);
 
-                            // Если мы попробовали достаточно раз (например, 3)
-                            if (pending_tx_retry_count >= 2) {
-                                 ESP_LOGE(TAG, "Транзакция удалена из очереди после %d неудачных попыток, чтобы разблокировать другие.", pending_tx_retry_count);
-                                 delete_first_transaction_from_queue(); // Принудительное удаление
-                                 pending_tx_retry_count = 0; // Сбрасываем счетчик
+
+                            if (pending_tx_retry_count >= 1) {
+                                 ESP_LOGE(TAG, "Транзакция удалена из очереди после %d неудачных попыток", pending_tx_retry_count);
+                                 delete_first_transaction_from_queue();
+                                 pending_tx_retry_count = 0;
                             }
                         }
                         free(pending_tx);
-
-                        // Добавим небольшую задержку после попытки отправить транзакцию,
-                        // чтобы не спамить в случае сбоев и дать время на отправку телеметрии.
                         vTaskDelay(pdMS_TO_TICKS(2000));
                     }
-                }
+                }*/
         /*if (wifi_mqtt_is_connected()){
         	char *pending_tx = load_first_transaction_from_queue();
         	if(pending_tx){
@@ -1114,9 +1147,10 @@ extern "C" void app_main()
         ret = nvs_flash_init();
     }
     ESP_ERROR_CHECK(ret);
-    ESP_ERROR_CHECK(nvs_flash_init());
+    //ESP_ERROR_CHECK(nvs_flash_init());
 
     sum_totalcash = load_sum_totalcash();
+    //delete_first_transaction_from_queue();
     ESP_LOGI(TAG, "Initial sum_totalcash loaded from NVS: %d", sum_totalcash);
 
     ESP_ERROR_CHECK(esp_netif_init());
@@ -1161,9 +1195,4 @@ extern "C" void app_main()
 	xTaskCreate(bill_acceptor_task, "bill_acceptor_task", 4096, NULL, 9, NULL);
 	//xTaskCreate(bill_acceptor_task, "bill_acceptor_task", 4096, NULL, 5, NULL);
 }
-void setup() {
 
-}
-void loop() {
-
-}

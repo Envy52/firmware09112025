@@ -75,7 +75,8 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
         // Отправляем копию данных в очередь. Не блокируем, если очередь полна.
         if (xQueueSend(incoming_msg_queue, &msg, 0) != pdTRUE) {
             ESP_LOGE(TAG, "Очередь сообщений переполнена! Сообщение отброшено.");
-            free(msg.topic); free(msg.payload);
+            free(msg.topic);
+            free(msg.payload);
         }
         break;
     }

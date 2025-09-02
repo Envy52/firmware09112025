@@ -262,8 +262,42 @@ esp_err_t lcd_send_byte(uint8_t data, uint8_t mode) {
     return err;
 }*/
 
-
 esp_err_t lcd_init(void) {
+	if(lcd_mutex == NULL){
+		lcd_mutex = xSemaphoreCreateMutex();
+		if(lcd_mutex == NULL){
+			ESP_LOGE(TAG, "Failed to create LCD mutex");
+			return ESP_FAIL;
+		}
+	}
+    ESP_ERROR_CHECK(i2c_master_init());
+
+    vTaskDelay(pdMS_TO_TICKS(50));
+
+
+    ESP_ERROR_CHECK(lcd_send_byte(0x33, LCD_CMD));
+    vTaskDelay(pdMS_TO_TICKS(5));
+    ESP_ERROR_CHECK(lcd_send_byte(0x32, LCD_CMD));
+    vTaskDelay(pdMS_TO_TICKS(1));
+
+
+    ESP_ERROR_CHECK(lcd_send_byte(0x28, LCD_CMD));
+    vTaskDelay(pdMS_TO_TICKS(1));
+    ESP_ERROR_CHECK(lcd_send_byte(0x0C, LCD_CMD));
+    vTaskDelay(pdMS_TO_TICKS(1));
+    ESP_ERROR_CHECK(lcd_send_byte(0x06, LCD_CMD));
+    vTaskDelay(pdMS_TO_TICKS(1));
+    ESP_ERROR_CHECK(lcd_send_byte(0x01, LCD_CMD));
+    vTaskDelay(pdMS_TO_TICKS(5));
+
+    lcd_create_custom_chars();
+
+    return ESP_OK;
+}
+
+
+
+/*esp_err_t lcd_init(void) {
 	if(lcd_mutex == NULL){
 		lcd_mutex = xSemaphoreCreateMutex();
 		if(lcd_mutex == NULL){
@@ -281,7 +315,7 @@ esp_err_t lcd_init(void) {
     lcd_create_custom_chars();
 
     return ESP_OK;
-}
+}*/
 
 void lcd_display_network_status(void) {
     lcd_set_cursor(0, 19);
