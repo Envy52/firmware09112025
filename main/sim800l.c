@@ -2651,7 +2651,7 @@ void parse_incoming_json(const char *payload)
     if(cJSON_IsString(start_button) && (start_button->valuestring != NULL)){
 		if(strcmp(start_button->valuestring, "true") == 0){
 			water_event_t event = EVENT_START_PUMP;
-    		xQueueSend(event_queue, &event, NULL);
+    		xQueueSendFromISR(event_queue, &event, NULL);
     	}
 		else{
 			return;
@@ -2663,7 +2663,7 @@ void parse_incoming_json(const char *payload)
 	if(cJSON_IsString(stop_button) && (stop_button->valuestring != NULL)){
 		if(strcmp(stop_button->valuestring, "true") == 0){
 			water_event_t event = EVENT_STOP_PUMP;
-    		xQueueSend(event_queue, &event, NULL);
+    		xQueueSendFromISR(event_queue, &event, NULL);
     	}
 		else{
 			return;
@@ -2673,7 +2673,7 @@ void parse_incoming_json(const char *payload)
     if(cJSON_IsString(ozon_button) && (ozon_button->valuestring != NULL)){
 		if(strcmp(ozon_button->valuestring, "true") == 0){
 			water_event_t event = EVENT_OZON_START;
-			xQueueSend(event_queue, &event, NULL);
+			xQueueSendFromISR(event_queue, &event, NULL);
 		}
 		else{
 			return;
