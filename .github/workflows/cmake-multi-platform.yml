@@ -1,0 +1,74 @@
+# Имя рабочего процесса
+name: Сборка прошивки ESP-IDF
+
+# Условия запуска:
+# - При push в ветку 'production'
+# - При создании pull request в ветку 'production'
+# - workflow_dispatch позволяет запускать вручную со страницы Actions в GitHub
+on:
+  push:
+    branches: [ "production" ]
+  pull_request:
+    branches: [ "production" ]
+  workflow_dispatch:
+
+jobs:
+  build_firmware:
+    name: Сборка и архивация прошивки
+    # Запускаем на последней версии Ubuntu
+    runs-on: ubuntu-latest
+
+    steps:
+      # 1. Клонирование репозитория
+      # submodules: 'recursive' важен, если ваш проект использует компоненты как git-сабмодули
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: 'recursive'
+
+      # 2. Установка и настройка окружения ESP-IDF
+      # Это ключевой шаг. Он скачивает нужную версию IDF и весь тулчейн.
+      # Вы можете изменить esp-idf-version на ту, которую используете (например, 'v4.4', 'v5.1', 'latest')
+      - name: Setup ESP-IDF
+        uses: espressif/idf-actions/setup-idf@v5
+        with:
+          esp-idf-version: 'v5.1' # <-- УКАЖИТЕ ВАШУ ВЕРСИЮ IDF
+
+      # 3. Сборка проекта
+      # idf.py build - это стандартная команда для сборки проекта ESP-IDF
+      - name: Build the firmware
+        run: idf.py build
+
+      # 4. Копирование и переименование бинарного файла
+      - name: Prepare and copy firmware
+        id: prepare_firmware # Даем ID шагу, чтобы использовать его output в дальнейшем
+        run: |
+          mkdir -p root/payment-api/apps/api/uploads
+
+          SHORT_SHA=$(git rev-parse --short HEAD)
+
+          NEW_FILENAME="firmware-v1.0-${SHORT_SHA}.bin"
+
+          FIRMWARE_FILE=$(find build -name "*.bin" -type f ! -name "bootloader.bin" ! -name "partition-table.bin" | head -n 1)
+
+          if [ -z "$FIRMWARE_FILE" ]; then
+            echo "::error::Не удалось найти .bin файл прошивки в папке build!"
+            exit 1
+          fi
+
+          DESTINATION_PATH="root/payment-api/apps/api/uploads/${NEW_FILENAME}"
+
+          echo "Копирование файла '${FIRMWARE_FILE}' в '${DESTINATION_PATH}'"
+          cp "${FIRMWARE_FILE}" "${DESTINATION_PATH}"
+
+          echo "firmware_path=${DESTINATION_PATH}" >> $GITHUB_OUTPUT
+
+      # 5. Выгрузка артефакта
+      # Этот шаг сохраняет созданный файл как артефакт сборки.
+      # Его можно будет скачать прямо со страницы этого воркфлоу в GitHub.
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: esp-firmware-bin # Имя артефакта
+          path: ${{ steps.prepare_firmware.outputs.firmware_path }} # Путь к файлу, который мы сохранили на предыдущем шаге
+          retention-days: 7 # Сколько дней хранить артефакт
