@@ -30,7 +30,7 @@ jobs:
 
       # 3. Установка и настройка окружения ESP-IDF
       - name: Setup ESP-IDF
-        uses: espressif/idf-actions/setup-idf@v5
+        uses: espressif/esp-idf-ci-action@v1
         with:
           esp-idf-version: 'v5.3.1'
 
