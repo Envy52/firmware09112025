@@ -29,10 +29,10 @@ jobs:
           fi
 
       # 3. Установка и настройка окружения ESP-IDF
-      - name: Setup ESP-IDF
-        uses: espressif/esp-idf-ci-action@v1
-        with:
-          esp-idf-version: 'v5.3.1'
+      # - name: Setup ESP-IDF
+      #   uses: espressif/esp-idf-ci-action@v1
+      #   with:
+      #     esp-idf-version: 'v5.3.1'
 
       # 4. Сборка проекта
       - name: Build the firmware
