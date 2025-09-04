@@ -169,12 +169,6 @@ static esp_err_t i2c_master_init(void) { //esp_err_t
     return i2c_driver_install(I2C_MASTER_NUM, conf.mode, 0, 0, 0);
 }
 
-/**
- * @brief Загружает пользовательский символ в CGRAM дисплея.
- *
- * @param location Адрес в CGRAM (от 0 до 7).
- * @param charmap Массив из 8 байт, определяющий символ.
- */
 void lcd_load_custom_char(uint8_t location, const uint8_t *charmap) {
     if (location >= 8) return; // Можно загрузить только 8 символов
     lcd_send_byte(0x40 + (location * 8), LCD_CMD); // Устанавливаем адрес CGRAM
@@ -183,9 +177,7 @@ void lcd_load_custom_char(uint8_t location, const uint8_t *charmap) {
     }
 }
 
-/**
- * @brief Загружает все необходимые пользовательские символы при старте.
- */
+
 void lcd_create_custom_chars(void) {
     lcd_load_custom_char(WIFI_SYMBOL_LEVEL_1, wifi_level_1);
     lcd_load_custom_char(WIFI_SYMBOL_LEVEL_2, wifi_level_2);
@@ -320,12 +312,9 @@ esp_err_t lcd_init(void) {
 void lcd_display_network_status(void) {
     lcd_set_cursor(0, 19);
 
-    if (wifi_mqtt_is_connected()) { // Используем нашу абстрактную функцию
-        // Здесь можно добавить логику для отображения уровня сигнала Wi-Fi,
-        // но для начала просто покажем иконку сильного сигнала.
+    if (wifi_mqtt_is_connected()) {
         lcd_send_byte(WIFI_SYMBOL_LEVEL_3, LCD_CHR);
     } else {
-        // Если MQTT не подключен, показываем иконку отсутствия связи
         lcd_send_byte(WIFI_SYMBOL_NO_CONN, LCD_CHR);
     }
 }
@@ -649,41 +638,6 @@ void lcd_display_string_decrimentation(const char *str, int second) {
         
     }
 }
-/*// Функция обратного вызова таймера (вызывается каждую секунду)
-static void ozon_timer_callback(TimerHandle_t xTimer)
-{
-	if (current_menu_state != MENU_OZON) {
-        xTimerStop(xTimer, 0);
-        return;
-    }
-	//lcd_clear()
-    if (ozon_time_remaining > 0)
-    {
-        lcd_set_cursor(3, 0);
-        char buffer[20];
-        snprintf(buffer, sizeof(buffer), "Ozon: %d sec", ozon_time_remaining);
-        lcd_display_string(buffer);
-        lcd_set_cursor(3, 11);
-        lcd_display_string("         ");
-
-        // Уменьшаем счётчик
-        ozon_time_remaining--;
-    }
-    else
-    {
-        // Очистка строки перед выводом
-        lcd_set_cursor(3, 0);
-        lcd_display_string("                   ");  
-
-        lcd_set_cursor(3, 0);
-        //lcd_display_string("Ozonlash tugallandi");
-        vTaskDelay(pdMS_TO_TICKS(500));
-        lcd_display_string("                          ");
-
-        // Остановить таймер
-        xTimerStop(ozon_timer, 0);
-    }
-}*/
 
 int get_digit_count(int num) {
     if (num == 0) return 1; 
@@ -694,43 +648,6 @@ int get_digit_count(int num) {
     }
     return count;
 }
-
-/*// Функция обратного вызова таймера (вызывается каждую секунду)
-static void ozon_timer_callback(TimerHandle_t xTimer)
-{
-    if (ozon_time_remaining > 0)
-    {
-		//lcd_clear();
-        // Очищаем строку и печатаем оставшееся время
-        lcd_set_cursor(3, 0);
-        char buffer[20];
-
-        // %d достаточно, если значение укладывается в диапазон int.
-        // Если OZON_TIMER_DURATION может быть очень большим, используйте %ld (long) или %u (unsigned).
-   
-        lcd_set_cursor(3, 0);
-        lcd_display_string("                   ");
-        vTaskDelay(pdMS_TO_TICKS(10)); 
-        lcd_set_cursor(3, 0);
-        snprintf(buffer, sizeof(buffer), "Ozon: %d sec", ozon_time_remaining);
-        lcd_display_string(buffer);
-
-        // Уменьшаем счётчик
-        ozon_time_remaining--;
-    }
-    else
-    {
-		//lcd_clear();
-        // Таймер завершился, показываем сообщение и отключаем таймер
-        lcd_set_cursor(3, 0);
-        lcd_display_string("Ozonlash tugallandi");
-        vTaskDelay(pdMS_TO_TICKS(10)); 
-        lcd_set_cursor(3, 0);
-        lcd_display_string("                   ");
-
-        xTimerStop(ozon_timer, 0);
-    }
-}*/
 
 void lcd_display_string_clean(uint8_t row, const char *str) {
     char buffer[LCD_LINE_LENGTH + 1];
@@ -851,7 +768,7 @@ void lcd_display_message_ozon(void)
 static void payment_force_callback(TimerHandle_t xTimer)
 {
     if (current_menu_state == MENU_PAYMENT) {
-        current_menu_state = -1; // Сброс флага, чтобы обновление сработало
+        current_menu_state = -1;
         lcd_set_menu_state(MENU_IDLE);
     }
 }

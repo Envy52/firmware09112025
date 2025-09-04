@@ -14,6 +14,7 @@ idf_component_register(
 	 mqtt_manager.c
 	 wifi_connect.c
 	 sim7600.c
+	 POS.c
     INCLUDE_DIRS header src include 
     REQUIRES 
     # 

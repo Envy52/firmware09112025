@@ -28,9 +28,10 @@
 #include "esp_netif.h"
 #include "esp_event.h"
 #include <string.h>
+extern char current_language[3];
 
 
-extern EventGroupHandle_t wifi_event_group; // Объявляем, что группа событий существует
+extern EventGroupHandle_t wifi_event_group;
 extern const int WIFI_CONNECTED_BIT;
 extern const int WIFI_FAIL_BIT;
 
@@ -475,7 +476,7 @@ void publish_task(void *pvParameter)
         int needed = snprintf(NULL, 0,
             "{\"imei\":\"%s\", \"humidity\":\"%.1f\", "
             "\"temperature\":\"%.1f\", \"tds\":\"%.2f\", \"coins\":\"%d\", "
-            "\"banknotes\":\"%d\", \"total_cash\":\"%d\", \"sold_litres\":\"%.2f\", "
+            "\"banknotes\":\"%d\", \"total_cash\":\"%d\", \"filter\":\"%s\", \"language\":\"%s\", \"sold_litres\":\"%.2f\", "
             "\"litres_price\":\"%d\", \"signal_quality\":\"%d\", \"amount_money\":\"%d\", \"status_atm\":\"%s\"}",
             imei,
             current_humidity,
@@ -484,6 +485,8 @@ void publish_task(void *pvParameter)
             coins_count,
             banknotes_count,
             new_total,
+			date,
+			current_language,
             sold_litres,
             litres_price,
             g_sim800_signal_dbm,
@@ -508,7 +511,7 @@ void publish_task(void *pvParameter)
         snprintf(json_data, needed + 1,
             "{\"imei\":\"%s\", \"humidity\":\"%.1f\", "
             "\"temperature\":\"%.1f\", \"tds\":\"%.2f\", \"coins\":\"%d\", "
-            "\"banknotes\":\"%d\", \"total_cash\":\"%d\", \"sold_litres\":\"%.2f\", "
+            "\"banknotes\":\"%d\", \"total_cash\":\"%d\", \"filter\":\"%s\", \"language\":\"%s\", \"sold_litres\":\"%.2f\", "
             "\"litres_price\":\"%d\", \"signal_quality\":\"%d\",\"amount_money\":\"%d\", \"status_atm\":\"%s\"}",
             imei,
             current_humidity,
@@ -517,6 +520,8 @@ void publish_task(void *pvParameter)
             coins_count,
             banknotes_count,
             new_total,
+			date,
+			current_language,
             sold_litres,
             litres_price,
             g_sim800_signal_dbm,
@@ -815,7 +820,7 @@ void WIFI_task(void *pvParameters)
     network_init_state_t state = STATE_START;
     network_init_state_t state_before_retry = STATE_START;
 
-    while (true) { // Бесконечный цикл, FSM будет работать постоянно
+    while (true) {
         switch (state) {
             case STATE_START: {
                 ESP_LOGI(TAG, "FSM: Начало инициализации сетевых компонентов...");
@@ -826,14 +831,14 @@ void WIFI_task(void *pvParameters)
 
             case STATE_SIM_UART_INIT: {
                 ESP_LOGI(TAG, "FSM: Инициализация UART для SIM800L...");
-                sim800l_uart_init(); // Перенесите вызов, если он нужен здесь
+                sim800l_uart_init();
                 state = STATE_SIM_GET_IMEI;
                 break;
             }
 
             case STATE_SIM_GET_IMEI: {
                 ESP_LOGI(TAG, "FSM: Попытка #%d получения IMEI...", retry_count + 1);
-                if (sim800l_get_imei_and_shutdown(imei, sizeof(imei))) { // Убедитесь, что эта функция корректно работает
+                if (sim800l_get_imei_and_shutdown(imei, sizeof(imei))) {
                     ESP_LOGI(TAG, "FSM: IMEI успешно получен: %s", imei);
                     retry_count = 0;
                     state = STATE_WIFI_CONNECT;
@@ -964,23 +969,18 @@ void WIFI_task(void *pvParameters)
                             snprintf(topic_command, sizeof(topic_command), "command/%s", imei);
                             snprintf(topic_payment, sizeof(topic_payment), "payment/%s", imei);
 
-                            // --- Главный цикл мониторинга и обработки ---
                             while (true) {
-                                // Эффективно ждем сообщения 1 секунду. Если придет раньше - проснемся.
-                                // Если нет - просто проверим статус соединения.
+
                                 if (xQueueReceive(msg_queue, &msg, pdMS_TO_TICKS(1000)) == pdTRUE) {
-                                    // Сообщение получено! Обрабатываем.
                                     if (strcmp(msg.topic, topic_command) == 0) {
                                         parse_incoming_json(msg.payload);
                                     } else if (strcmp(msg.topic, topic_payment) == 0) {
                                         parse_incoming_payment(msg.payload);
                                     }
-                                    // Освобождаем память, которую выделил для нас mqtt_manager.
                                     free(msg.topic);
                                     free(msg.payload);
                                 }
 
-                                // Проверяем статус соединения.
                                 if (!wifi_mqtt_is_connected()) {
                                     ESP_LOGW(TAG, "Обнаружено отключение! Перезапуск сетевого стека...");
 

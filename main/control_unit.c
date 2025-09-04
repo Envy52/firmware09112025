@@ -24,8 +24,11 @@
 #include "tds.h"
 #include "bill_acceptor_ict104u.h"
 
+static bool is_pomp_running;
+
 
 static SemaphoreHandle_t money_mutex;
+static int encashment_confirm_counter = 0;
 
 
 extern char date[DATE_BUFFER_SIZE];
@@ -218,6 +221,9 @@ static void final_warning_task(void *arg) {
 float dispensed_liters = 0.0f; 
 void update_total_cash()
 {
+
+	if(xSemaphoreTake(money_mutex, pdMS_TO_TICKS(1000)) == pdTRUE){
+
     int coins = coin_counter_get_total();
     //Pulse
     //int banknotes = bill_counter_get_total();
@@ -247,6 +253,10 @@ void update_total_cash()
         }
         ESP_LOGI(TAG, "Updated remaining_liters: %.2f L (sold_litres=%.2f)", remaining_liters, sold_litres);
     }
+
+    xSemaphoreGive(money_mutex);
+
+
     if (deposit_cash > 0 || total_cash > 0 || new_total > 0) {
         lcd_set_menu_state(MENU_PAYMENT);
         ESP_LOGI(TAG, "Switching to MENU_PAYMENT (deposit_cash=%d, total_cash=%d)", deposit_cash, total_cash);
@@ -262,6 +272,11 @@ void update_total_cash()
 		}
         ESP_LOGI(TAG, "Switching to MENU_IDLE (deposit_cash=0)");
     }
+	}
+    else{
+    	ESP_LOGE(TAG, "Failed to take money_mutex in update_total_cash");
+    }
+
 }
 
 
@@ -269,31 +284,39 @@ void reset_transaction_state()
 {
     ESP_LOGI(TAG, "Resetting transaction variables and hardware counters...");
 
-    reset_transaction_sent_flag();
-    pump_running = false;
-    sessionEnded = true;
-    new_total = 0;
-    total_cash = 0;
-    deposit_cash = 0;
-    spent_cash = 0;
-    sold_litres = 0.0f;
-    remaining_liters = 0.0f;
-    dispensed_liters = 0.0f;
-    dispensed_liters_total = 0.0f;
-    delta_pulse_count = 0;
-    last_pulse_count = 0;
+    if(xSemaphoreTake(money_mutex, pdMS_TO_TICKS(1000)) == pdTRUE){
 
-    coin_counter_reset();
-    reset_ict104u_banknote_counts();
-    //bill_counter_reset();
-    //bill_counter_reset();
+		reset_transaction_sent_flag();
+		pump_running = false;
+		sessionEnded = true;
+		new_total = 0;
+		total_cash = 0;
+		deposit_cash = 0;
+		spent_cash = 0;
+		sold_litres = 0.0f;
+		remaining_liters = 0.0f;
+		dispensed_liters = 0.0f;
+		dispensed_liters_total = 0.0f;
+		delta_pulse_count = 0;
+		last_pulse_count = 0;
+
+		coin_counter_reset();
+		reset_ict104u_banknote_counts();
+		//bill_counter_reset();
+		//bill_counter_reset();
 
 
-    if (flow_pcnt_unit) {
-        pcnt_unit_clear_count(flow_pcnt_unit);
+		if (flow_pcnt_unit) {
+			pcnt_unit_clear_count(flow_pcnt_unit);
+		}
+
+		ESP_LOGI(TAG, "✅ Transaction state and counters have been reset.");
+
+		xSemaphoreGive(money_mutex);
+    	}
+    else{
+    	ESP_LOGE(TAG, "Failed to take money_mutex in reset_transaction_state");
     }
-
-    ESP_LOGI(TAG, "✅ Transaction state and counters have been reset.");
 }
 
 
@@ -552,8 +575,8 @@ static void start_inactivity_display_timer(void)
     if (inactivity_display_timer == NULL) {
         inactivity_display_timer = xTimerCreate(
             "InactDisp",
-            pdMS_TO_TICKS(1000),   // 1 с
-            pdTRUE,                // периодический
+            pdMS_TO_TICKS(1000),
+            pdTRUE,
             NULL,
             inactivity_display_callback);
     }
@@ -928,14 +951,12 @@ void load_or_fetch_imei()
     
     ESP_LOGI(TAG, "Stored IMEI in NVS: %s", have_stored_imei ? stored_imei : "None");
 
-    // Пробуем получить IMEI с SIM800L
     bool imei_ok = sim800l_init() && sim800l_get_imei_to_variable();
     
     if (imei_ok) {
         ESP_LOGI(TAG, "Read IMEI from SIM800L: %s", imei);
         strncpy(global_imei, imei, IMEI_MAX_LEN);
         
-        // Если IMEI с SIM800L отличается от сохранённого, обновляем NVS
         if (!have_stored_imei || strcmp(stored_imei, imei) != 0) {
             ESP_LOGI(TAG, "New IMEI detected, saving to NVS...");
             save_imei_to_nvs(imei);
@@ -1009,14 +1030,16 @@ static void water_system_task(void *arg) {
         if (xQueueReceive(event_queue, &event, poll_delay) == pdTRUE) {
             switch (event) {
 				case EVENT_REGISTER_FIRST:
-				     clear_register_state(); 
-                     //esp_restart();           
+				     clear_register_state();
 					break; 
 
                 case EVENT_START_PUMP:
+                	if(xSemaphoreTake(money_mutex, pdMS_TO_TICKS(1000)) == pdTRUE){
+
                     if (ozon_blocking) {
 				        ESP_LOGW(TAG, "Ignoring START_PUMP event: Ozonation is active.");
-				        break; //выходим из case
+				        xSemaphoreGive(money_mutex);
+				        break;
 				    }
                     sessionEnded = false;
                     if (total_cash <= 0){
@@ -1032,6 +1055,8 @@ static void water_system_task(void *arg) {
                         
                         ESP_LOGI(TAG, "Pump started: sold=%.2f L, remain=%.2f L", 
                                  sold_litres, remaining_liters);
+                        }
+                    	xSemaphoreGive(money_mutex);
                     }
                     break;
                     
@@ -1041,7 +1066,6 @@ static void water_system_task(void *arg) {
 				        ESP_LOGI(TAG, "💵 Bill inserted — switching to MENU_PAYMENT");
 				    }
 				 break;
-				static int encashment_confirm_counter = 0;
 
 				case EVENT_ENCASHMENT:
 				    if (encashment_triggered) {
@@ -1074,7 +1098,7 @@ static void water_system_task(void *arg) {
 				    break;
 				    
                 case EVENT_OTA_UPDATE:
-                	ESP_LOGI(TAG, "Encashment button pressed 10 times, starting OTA update...");
+                	ESP_LOGI(TAG, "Starting OTA update...");
     				start_ota_update();  
     				encashment_press_count = 0;  
     				break;
@@ -1100,20 +1124,57 @@ static void water_system_task(void *arg) {
                 	
 
                 case EVENT_STOP_PUMP:
-                    pump_running = false;
-                    ozon_allowed = true;
-                    gpio_set_level(PUMP_PIN, 0);
-                    gpio_set_level(ENABLE_PIN, 1);
-                    if (remaining_liters > 0.0f) {
-                        lcd_set_menu_state(MENU_PAYMENT);
-                        start_inactivity_display_timer();
-                    } else {
-                        lcd_set_menu_state(MENU_IDLE);
-                    }
-                    ESP_LOGI(TAG, "Pump stopped");
+                	if(xSemaphoreTake(money_mutex, pdMS_TO_TICKS(1000)) == pdTRUE){
+
+						pump_running = false;
+						ozon_allowed = true;
+						gpio_set_level(PUMP_PIN, 0);
+						gpio_set_level(ENABLE_PIN, 1);
+						if (remaining_liters > 0.0f) {
+							lcd_set_menu_state(MENU_PAYMENT);
+							start_inactivity_display_timer();
+						} else {
+							lcd_set_menu_state(MENU_IDLE);
+						}
+						ESP_LOGI(TAG, "Pump stopped");
+						xSemaphoreGive(money_mutex);
+                	}
                     break;
-                    
                 case EVENT_OZON_START:
+                    if (xSemaphoreTake(money_mutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
+                        if (ozon_allowed && total_cash > 0 && !ozon_active) {
+                            if (ozon_timer != NULL) {
+                                ozon_time_remaining = 10;
+                                if (xTimerIsTimerActive(ozon_timer)) {
+                                    xTimerReset(ozon_timer, 0);
+                                } else {
+                                    xTimerStart(ozon_timer, 0);
+                                }
+                            }
+                            if(inactivity_timer){
+                               xTimerReset(inactivity_timer, 0);
+                            }
+
+                            ozon_allowed = false;
+                            ozon_active = true;
+                            ozon_blocking = true;
+                            previous_menu_state = current_menu_state;
+
+                            gpio_set_level(OZON_PIN, 1);
+                            lcd_set_menu_state(MENU_OZON);
+                            lcd_display_message_ozon();
+                            ESP_LOGI(TAG, "Ozon started");
+
+                        } else {
+                            ESP_LOGI(TAG, "Ozon already active or not allowed");
+                        }
+                        xSemaphoreGive(money_mutex);
+
+                    } else {
+                        ESP_LOGE(TAG, "Failed to take money_mutex for OZON_START");
+                    }
+                    break;
+                /*case EVENT_OZON_START:
                 	if (ozon_allowed && total_cash > 0 && !ozon_active) {
                 		if (ozon_timer != NULL) {
                 			ozon_time_remaining = 10;
@@ -1139,7 +1200,7 @@ static void water_system_task(void *arg) {
                 				} else {
                 					ESP_LOGI(TAG, "Ozon already active or not allowed");
                 				}
-                				break;
+                				break;*/
 
                     /*case EVENT_OZON_START:
 					    if (ozon_allowed && total_cash > 0 && !ozon_active) {
@@ -1236,29 +1297,30 @@ static void water_system_task(void *arg) {
         }
         
 
-        if (pump_running) {
-			int current_count = 0;
-			if (flow_pcnt_unit) {
-			    pcnt_unit_get_count(flow_pcnt_unit, &current_count);
-			}
-			int32_t delta = current_count - last_pulse_count;
-			if (delta > 0) {
-			    double flow_increment = (double)delta / CALIBRATION_FACTOR;
-			    remaining_liters   -= flow_increment;
-			    dispensed_liters   += flow_increment;
-			    dispensed_liters_total += flow_increment; 
-			
-			    double cost_deducted = flow_increment * litres_price;
-			    spent_cash += cost_deducted;
-			
-			    int current_cash = deposit_cash - spent_cash;
-			    if (current_cash < 0) current_cash = 0;
-			    total_cash = current_cash;
-			    
-			    ESP_LOGI(TAG, "Flow: %.3f L used => Remaining=%.2f L", flow_increment, remaining_liters);
-			
-			}
-			last_pulse_count = current_count;
+        if(xSemaphoreTake(money_mutex, pdMS_TO_TICKS(1000)) == pdTRUE){
+			if (pump_running) {
+				int current_count = 0;
+				if (flow_pcnt_unit) {
+					pcnt_unit_get_count(flow_pcnt_unit, &current_count);
+				}
+					int32_t delta = current_count - last_pulse_count;
+					if (delta > 0) {
+						double flow_increment = (double)delta / CALIBRATION_FACTOR;
+						remaining_liters   -= flow_increment;
+						dispensed_liters   += flow_increment;
+						dispensed_liters_total += flow_increment;
+
+						double cost_deducted = flow_increment * litres_price;
+						spent_cash += cost_deducted;
+
+						int current_cash = deposit_cash - spent_cash;
+						if (current_cash < 0) current_cash = 0;
+						total_cash = current_cash;
+
+						ESP_LOGI(TAG, "Flow: %.3f L used => Remaining=%.2f L", flow_increment, remaining_liters);
+
+					}
+					last_pulse_count = current_count;
 
 			/*//lcd_set_menu_state(MENU_RUNNING);
             int current_count = 0;
@@ -1323,7 +1385,7 @@ static void water_system_task(void *arg) {
         				esp_task_wdt_reset(); 
         				//esp_restart();
         				water_event_t event = EVENT_RESET_ATM;
-                        xQueueSendFromISR(event_queue, &event, NULL);
+                        xQueueSend(event_queue, &event, 0);
         				lcd_set_menu_state(MENU_IDLE);
     					}
                     
@@ -1336,7 +1398,12 @@ static void water_system_task(void *arg) {
                 }
 
             }
+			xSemaphoreGive(money_mutex);
+    } else {
+        ESP_LOGE(TAG, "Failed to take money_mutex for flow calculation");
     }
+
+
 }
 
 
