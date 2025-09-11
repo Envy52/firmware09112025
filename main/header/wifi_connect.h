@@ -31,6 +31,8 @@ void wifi_start_connecting(void);
  * @return true, если подключен, иначе false.
  */
 bool is_wifi_connected(void);
+void wifi_stop(void);
+void wifi_deinitialize(void);
 
 /**
  * @brief Возвращает хэндл группы событий Wi-Fi.

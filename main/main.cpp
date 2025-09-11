@@ -1010,7 +1010,18 @@ void WIFI_task(void *pvParameters)
                     state = STATE_FAILURE;
                 } else {
                     ESP_LOGI(TAG, "FSM: Ожидание %d мс перед повторной попыткой... (попытка %d)", RETRY_DELAY_MS, retry_count);
+
+                    if (state_before_retry == STATE_WIFI_CONNECT) {
+                    	wifi_deinitialize();
+                    }
+
                     vTaskDelay(pdMS_TO_TICKS(RETRY_DELAY_MS));
+
+                    if (state_before_retry == STATE_WIFI_CONNECT) {
+
+                    	wifi_driver_init_and_handlers();
+                     }
+
                     state = state_before_retry;
                 }
                 break;
