@@ -1,10 +1,6 @@
 # Имя рабочего процесса
-name: Сборка прошивки ESP-IDF
+name: Сборка и отправка прошивки ESP-IDF
 
-# Условия запуска:
-# - При push в ветку 'production'
-# - При создании pull request в ветку 'production'
-# - workflow_dispatch позволяет запускать вручную со страницы Actions в GitHub
 on:
   push:
     branches: [ "production" ]
@@ -13,62 +9,81 @@ on:
   workflow_dispatch:
 
 jobs:
-  build_firmware:
-    name: Сборка и архивация прошивки
-    # Запускаем на последней версии Ubuntu
-    runs-on: ubuntu-latest
+  build_and_deploy:
+    name: Сборка и отправка прошивки
+    runs-on: [self-hosted, linux, x64]
 
     steps:
       # 1. Клонирование репозитория
-      # submodules: 'recursive' важен, если ваш проект использует компоненты как git-сабмодули
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           submodules: 'recursive'
 
-      # 2. Установка и настройка окружения ESP-IDF
-      # Это ключевой шаг. Он скачивает нужную версию IDF и весь тулчейн.
-      # Вы можете изменить esp-idf-version на ту, которую используете (например, 'v4.4', 'v5.1', 'latest')
-      - name: Setup ESP-IDF
-        uses: espressif/idf-actions/setup-idf@v5
-        with:
-          esp-idf-version: 'v5.1' # <-- УКАЖИТЕ ВАШУ ВЕРСИЮ IDF
-
-      # 3. Сборка проекта
-      # idf.py build - это стандартная команда для сборки проекта ESP-IDF
-      - name: Build the firmware
-        run: idf.py build
-
-      # 4. Копирование и переименование бинарного файла
-      - name: Prepare and copy firmware
-        id: prepare_firmware # Даем ID шагу, чтобы использовать его output в дальнейшем
+      # 2. Очистка предыдущей сборки
+      - name: Clean previous build artifacts
         run: |
-          mkdir -p root/payment-api/apps/api/uploads
+          if [ -d "build" ]; then
+            echo "Removing previous build directory..."
+            rm -rf build
+          fi
 
-          SHORT_SHA=$(git rev-parse --short HEAD)
+      # 3. Установка и настройка окружения ESP-IDF
+      # - name: Setup ESP-IDF
+      #   uses: espressif/esp-idf-ci-action@v1
+      #   with:
+      #     esp-idf-version: 'v5.3.1'
 
-          NEW_FILENAME="firmware-v1.0-${SHORT_SHA}.bin"
+      # 4. Сборка проекта
+      - name: Build the firmware
+        run: |
+            . /opt/esp-idf-v5.3.1/export.sh
+            idf.py build
 
+      # 5. Отправка прошивки на бэкенд
+      - name: Upload Firmware to Backend
+        run: |
+          echo "Ищем файл прошивки..."
+          # Находим основной .bin файл проекта в папке build
           FIRMWARE_FILE=$(find build -name "*.bin" -type f ! -name "bootloader.bin" ! -name "partition-table.bin" | head -n 1)
 
           if [ -z "$FIRMWARE_FILE" ]; then
             echo "::error::Не удалось найти .bin файл прошивки в папке build!"
             exit 1
           fi
+          echo "Найден файл: ${FIRMWARE_FILE}"
 
-          DESTINATION_PATH="root/payment-api/apps/api/uploads/${NEW_FILENAME}"
+          # Генерируем уникальное имя файла и версию, как в прошлый раз
+          SHORT_SHA=$(git rev-parse --short HEAD)
+          VERSION_STRING="v1.0-${SHORT_SHA}"
+          FILENAME_FOR_UPLOAD="${VERSION_STRING}.bin"
+          
+          echo "Отправка на эндпоинт..."
+          
+          # Отправляем multipart/form-data запрос с помощью curl
+          # --fail: Завершить с ошибкой, если HTTP статус > 400
+          # -F "firmware=@...": Прикрепляет файл. 'firmware' - это имя поля для файла.
+          # -F "version=...": Прикрепляет текстовое поле 'version'. Ваш бэкенд его ожидает.
+          curl --fail -X POST \
+            -F "firmware=@${FIRMWARE_FILE};filename=${FILENAME_FOR_UPLOAD}" \
+            -F "version=${VERSION_STRING}" \
+            "${{ secrets.API_ENDPOINT_URL }}"
+            # Если нужна авторизация, добавьте заголовок:
+            # -H "Authorization: Bearer ${{ secrets.API_SECRET_KEY }}"
 
-          echo "Копирование файла '${FIRMWARE_FILE}' в '${DESTINATION_PATH}'"
-          cp "${FIRMWARE_FILE}" "${DESTINATION_PATH}"
-
-          echo "firmware_path=${DESTINATION_PATH}" >> $GITHUB_OUTPUT
-
-      # 5. Выгрузка артефакта
-      # Этот шаг сохраняет созданный файл как артефакт сборки.
-      # Его можно будет скачать прямо со страницы этого воркфлоу в GitHub.
-      - name: Upload firmware artifact
-        uses: actions/upload-artifact@v4
+      # 6. Выгрузка артефакта (как резервная копия)
+      # Этот шаг полезен для отладки и на случай проблем с бэкендом.
+      - name: Upload firmware artifact as backup
+        id: prepare_artifact
+        run: |
+          # Этот шаг нужен, чтобы переименовать файл перед загрузкой в артефакты
+          FIRMWARE_FILE=$(find build -name "*.bin" -type f ! -name "bootloader.bin" ! -name "partition-table.bin" | head -n 1)
+          SHORT_SHA=$(git rev-parse --short HEAD)
+          NEW_FILENAME="firmware-v1.0-${SHORT_SHA}.bin"
+          cp "${FIRMWARE_FILE}" "${NEW_FILENAME}"
+          echo "artifact_path=${NEW_FILENAME}" >> $GITHUB_OUTPUT
+      - uses: actions/upload-artifact@v4
         with:
-          name: esp-firmware-bin # Имя артефакта
-          path: ${{ steps.prepare_firmware.outputs.firmware_path }} # Путь к файлу, который мы сохранили на предыдущем шаге
-          retention-days: 7 # Сколько дней хранить артефакт
+          name: esp-firmware-bin-backup
+          path: ${{ steps.prepare_artifact.outputs.artifact_path }}
+          retention-days: 7
