@@ -45,6 +45,7 @@ typedef enum {
 } try_nominal_t;
 
 
+
 typedef enum {
 	STATE_INIT = 0,
 	STATE_WAIT_ENABLE_CONFIRMATION,
@@ -58,6 +59,7 @@ typedef enum {
 	STATE_DISABLE_INSERT,
 	STATE_RESET
 } bill_acceptor_state_t;
+
 
 
 #define TAG "ICT104U"

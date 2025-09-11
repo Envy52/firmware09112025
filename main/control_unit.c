@@ -23,8 +23,15 @@
 #include "driver/uart.h"
 #include "tds.h"
 #include "bill_acceptor_ict104u.h"
+#include "freertos/semphr.h"
 
 static bool is_pomp_running;
+
+
+extern volatile bool g_reset_bill_acceptor;
+
+static TimerHandle_t start_button_timer = NULL;
+static TimerHandle_t stop_button_timer = NULL;
 
 
 static SemaphoreHandle_t money_mutex;
@@ -41,6 +48,7 @@ extern volatile bool terminate_water_system_task;
 
 #define INACTIVITY_TIMEOUT_MS 120000
 #define FINAL_WARNING_TIME_MS 10000  
+#define DEBOUNCE_PERIOD_MS 300
 int32_t last_pulse_count = 0;
 
 volatile bool start_pressed = false;
@@ -87,7 +95,7 @@ int new_total;
 static int encashment_press_count = 0;
 
 bool init_show = true;
-int CALIBRATION_FACTOR = 457;
+int CALIBRATION_FACTOR = 475;
 
 RTC_DATA_ATTR bool first_boot_of_session = false;
 static menu_state_t previous_menu_state = MENU_IDLE;
@@ -129,6 +137,21 @@ static void IRAM_ATTR flow_sensor_isr_handler(void *arg) {
 
 static volatile water_event_t last_sent_event = -1;
 
+void update_calibration_factor(int new_factor) {
+    if (new_factor > 0 && new_factor != CALIBRATION_FACTOR) {
+        ESP_LOGI(TAG, "Получена команда на изменение CALIBRATION_FACTOR с %d на %d", CALIBRATION_FACTOR, new_factor);
+        CALIBRATION_FACTOR = new_factor;
+        save_calibration_factor(new_factor);
+    } else {
+        ESP_LOGW(TAG, "Попытка установить некорректный или такой же CALIBRATION_FACTOR: %d", new_factor);
+    }
+}
+
+void button_timer_callback(TimerHandle_t xTimer){
+	uint32_t button_pin = (uint32_t)pvTimerGetTimerID(xTimer);
+
+	gpio_intr_enable((gpio_num_t)button_pin);
+}
 
 void mqtt_watchdog_callback(TimerHandle_t xTimer)
 {
@@ -230,11 +253,11 @@ void update_total_cash()
     //ICT104U
     int banknotes = get_ict104u_total_bills();
     //bill_counter_get_total();
-    new_total = coins + banknotes;
-    total_cash = coins + banknotes;
+    new_total = coins + banknotes; //coins +
+    total_cash =  coins + banknotes; //coins +
 
-    ESP_LOGI(TAG, "update_total_cash: coins=%d, banknotes=%d, old total=%d, new_total=%d",
-             coins, banknotes, total_cash, new_total);
+    ESP_LOGI(TAG, "update_total_cash: banknotes=%d, coins=%d, old total=%d, new_total=%d", //coins=%d,
+             banknotes, coins, total_cash, new_total); //coins,
              
     if (new_total > deposit_cash) {  
         deposit_cash = new_total;  
@@ -244,7 +267,7 @@ void update_total_cash()
     if (total_cash < 0) total_cash = 0;  
 
     
-    if (litres_price > 0.0f) {
+    /*if (litres_price > 0.0f) {
         float new_sold_litres = (float)total_cash / litres_price;
         if (new_sold_litres > sold_litres) {
             float diff = new_sold_litres - sold_litres;
@@ -252,6 +275,21 @@ void update_total_cash()
             sold_litres = new_sold_litres;
         }
         ESP_LOGI(TAG, "Updated remaining_liters: %.2f L (sold_litres=%.2f)", remaining_liters, sold_litres);
+    }*/
+
+    if (litres_price > 0) {
+        float total_entitled_liters = (float)deposit_cash / litres_price;
+
+        sold_litres = total_entitled_liters;
+
+        remaining_liters = total_entitled_liters - dispensed_liters;
+
+        if (remaining_liters < 0) {
+            remaining_liters = 0;
+        }
+
+        ESP_LOGI(TAG, "Recalculated session: Entitled=%.2f L, Dispensed=%.2f L, Remaining=%.2f L",
+                 total_entitled_liters, dispensed_liters, remaining_liters);
     }
 
     xSemaphoreGive(money_mutex);
@@ -486,7 +524,7 @@ static volatile uint32_t last_press_time = 0;
 
 bool check_debounce() {
     uint32_t current_time = xTaskGetTickCountFromISR() * portTICK_PERIOD_MS;
-    if ((current_time - last_press_time) < 600) {  
+    if ((current_time - last_press_time) < 800) {
         return false;
     }
     last_press_time = current_time;
@@ -1030,7 +1068,7 @@ static void water_system_task(void *arg) {
         if (xQueueReceive(event_queue, &event, poll_delay) == pdTRUE) {
             switch (event) {
 				case EVENT_REGISTER_FIRST:
-				     clear_register_state();
+				     //clear_register_state();
 					break; 
 
                 case EVENT_START_PUMP:
@@ -1060,12 +1098,22 @@ static void water_system_task(void *arg) {
                     }
                     break;
                     
-                 case EVENT_BILL_INSERTED:
+                case EVENT_BILL_INSERTED:
+                    ESP_LOGI(TAG, "💵 Bill inserted event received. Updating total cash...");
+                    update_total_cash();
+
+                    if (total_cash > 0) {
+                        if (!pump_running) {
+                           lcd_set_menu_state(MENU_PAYMENT);
+                        }
+                    }
+                 break;
+                 /*case EVENT_BILL_INSERTED:
 				    if (total_cash > 0 || new_total > 0 || delta_pulse_count > 0) {
 				        lcd_set_menu_state(MENU_PAYMENT);
 				        ESP_LOGI(TAG, "💵 Bill inserted — switching to MENU_PAYMENT");
 				    }
-				 break;
+				 break;*/
 
 				case EVENT_ENCASHMENT:
 				    if (encashment_triggered) {
@@ -1369,28 +1417,32 @@ static void water_system_task(void *arg) {
                     remaining_liters = 0.0f;
                     gpio_set_level(PUMP_PIN, 0);
                     pump_running = false; 
+                    send_command(0x5E);
                     lcd_show_zero_cash();
                     vTaskDelay(pdMS_TO_TICKS(500));
                     //send_transaction_message_once();
-    				if (!sessionEnded) {
-        				lcd_clear();
-        				vTaskDelay(pdMS_TO_TICKS(100));
-        				lcd_set_menu_state(MENU_FILL);
-        				vTaskDelay(pdMS_TO_TICKS(5000));
+        			lcd_clear();
+        			vTaskDelay(pdMS_TO_TICKS(100));
+        			lcd_set_menu_state(MENU_FILL);
+        			vTaskDelay(pdMS_TO_TICKS(5000));
         				
-        				send_transaction_message_once();
-        				lcd_set_menu_state(MENU_THANK);
-        				vTaskDelay(pdMS_TO_TICKS(3000));
-        				
-        				esp_task_wdt_reset(); 
+        			send_transaction_message_once();
+        			//send_command(0x5E);
+
+
+        			//g_reset_bill_acceptor = true;
+
+
+        			/*lcd_set_menu_state(MENU_THANK);
+        			vTaskDelay(pdMS_TO_TICKS(3000));*/
+        			esp_task_wdt_reset();
         				//esp_restart();
-        				water_event_t event = EVENT_RESET_ATM;
-                        xQueueSend(event_queue, &event, 0);
-        				lcd_set_menu_state(MENU_IDLE);
-    					}
+        			water_event_t event = EVENT_RESET_ATM;
+                    xQueueSend(event_queue, &event, 0);
+        			lcd_set_menu_state(MENU_IDLE);
                     
                     vTaskDelay(pdMS_TO_TICKS(5)); 
-                    lcd_set_menu_state(MENU_IDLE);
+                    //lcd_set_menu_state(MENU_IDLE);
                     
                     ESP_LOGI(TAG, "Pump auto-stopped: no remaining liters");
                 } else {
@@ -1406,7 +1458,7 @@ static void water_system_task(void *arg) {
 
 }
 
-
+}
 static void pcnt_init_for_flow_sensor(void)
 {
     pcnt_unit_config_t unit_config = {
@@ -1474,7 +1526,14 @@ void control_unit_init(void)
         ret = nvs_flash_init();
     }
     ESP_ERROR_CHECK(ret);
+    load_calibration_factor();
 	inactivity_timer = xTimerCreate("InactivityTimer",pdMS_TO_TICKS(INACTIVITY_TIMEOUT_MS), pdFALSE,  NULL,inactivity_timer_callback);
+	start_button_timer = xTimerCreate("StartBtnTmr", pdMS_TO_TICKS(DEBOUNCE_PERIOD_MS), pdFALSE, (void *)START_BUTTON_PIN, button_timer_callback);
+	stop_button_timer = xTimerCreate("StopBtnTmr", pdMS_TO_TICKS(DEBOUNCE_PERIOD_MS), pdFALSE, (void *) STOP_BUTTON_PIN, button_timer_callback);
+
+	if(!start_button_timer || !stop_button_timer){
+		ESP_LOGE(TAG, "Failed to create timers for interrupt");
+	}
 
 	money_mutex = xSemaphoreCreateMutex();
 	if (!inactivity_timer) {
@@ -1545,7 +1604,7 @@ void control_unit_init(void)
         return;
     }
 
-    xTaskCreate(water_system_task, "water_system_task", 15000, NULL, 15, &water_system_task_handle);
+    xTaskCreate(water_system_task, "water_system_task", 16000, NULL, 15, &water_system_task_handle);
     xTaskCreate(final_warning_task, "final_warning_task", 6000, NULL, 4, &warning_task_handle);
 
 

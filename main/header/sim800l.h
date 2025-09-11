@@ -93,7 +93,8 @@ char *load_first_transaction_from_queue();
 esp_err_t delete_first_transaction_from_queue();
 void parse_transaction_error(const char *payload);
 bool sim800l_get_imei_and_shutdown(char* imei_buffer, size_t buffer_size);
-
+void save_calibration_factor(int factor);
+void load_calibration_factor(void);
 
 extern char imei[16];
 extern char last_4_digits[5];

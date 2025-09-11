@@ -91,6 +91,8 @@ TaskHandle_t read_task_handle = NULL;
 TaskHandle_t publish_task_handle = NULL;
 TaskHandle_t read_task_payment_handle = NULL;
 
+extern QueueHandle_t event_queue;
+
 /*
 typedef enum {
     STATE_INIT,
@@ -196,20 +198,42 @@ void LCD_Task(void *pvParameter) {
             lcd_task_handle = NULL;
             vTaskDelete(NULL);
         }
-        volatile int coins     = coin_counter_get_total();
+        //volatile int coins     = coin_counter_get_total();
         //Pulse Mode
 	    //volatile int banknotes = bill_counter_get_total();
 
         //ICT104U Mode
 	    volatile int banknotes = get_ict104u_total_bills();
-	    new_total = coins + banknotes;
-	    ESP_LOGI(TAG, "update_total_cash: coins=%d, banknotes=%d, old total=%d, new_total=%d",
-	             coins, banknotes, total_cash, new_total);   
+	    new_total =  banknotes;
+	    ESP_LOGI(TAG, "update_total_cash: banknotes=%d, old total=%d, new_total=%d", // \"coins\":\"%d\",
+	             banknotes, total_cash, new_total); //coins,
 	    //update_total_cash();
         menu_display();
         minutes_of_updates++;
         vTaskDelay(pdMS_TO_TICKS(30)); 
         switch (current_menu_state) {
+			/*case MENU_FILL:
+				ESP_LOGI("LCD_Task", "Displaying MENU_FILL for 5 seconds...");
+				vTaskDelay(pdMS_TO_TICKS(5000));
+
+				if (current_menu_state == MENU_FILL) {
+					ESP_LOGI("LCD_Task", "Transitioning from FILL to THANK YOU");
+					lcd_set_menu_state(MENU_THANK);
+				}
+					break;
+
+			case MENU_THANK:
+				ESP_LOGI("LCD_Task", "Displaying MENU_THANK for 3 seconds...");
+				vTaskDelay(pdMS_TO_TICKS(3000));
+
+				if (current_menu_state == MENU_THANK) {
+					ESP_LOGI("LCD_Task", "Session UI finished. Sending RESET_ATM event.");
+					water_event_t event = EVENT_RESET_ATM;
+					xQueueSend(event_queue, &event, 0);
+
+					lcd_set_menu_state(MENU_IDLE);
+				}
+			break;*/
             case MENU_IDLE:
                 vTaskDelay(pdMS_TO_TICKS(1000));
                 break;
@@ -217,7 +241,7 @@ void LCD_Task(void *pvParameter) {
                 vTaskDelay(pdMS_TO_TICKS(100));
                 break;
             case MENU_RUNNING:
-                vTaskDelay(pdMS_TO_TICKS(5));
+                vTaskDelay(pdMS_TO_TICKS(200));
                 break;
             case MENU_THANK:
             	vTaskDelay(pdMS_TO_TICKS(3000));
@@ -338,7 +362,6 @@ void read_task_payment_online(void *pvParameter) {
 
 void publish_task(void *pvParameter)
 {
-	//esp_task_wdt_reset();
     while (true)
     {
 		if (bill_jam) {
@@ -467,22 +490,23 @@ void publish_task(void *pvParameter)
 
         //ICT104U Mode
         volatile int banknotes_count = get_ict104u_total_bills();
-        new_total = coins_count + banknotes_count;
+        new_total = coins_count + banknotes_count; //coins_count +
 
         float sold_litres = (litres_price > 0) ? (float)total_cash / litres_price : 0.0f;
         //esp_task_wdt_reset();
 
 
+        //\"coins\":\"%d\",
         int needed = snprintf(NULL, 0,
             "{\"imei\":\"%s\", \"humidity\":\"%.1f\", "
-            "\"temperature\":\"%.1f\", \"tds\":\"%.2f\", \"coins\":\"%d\", "
+            "\"temperature\":\"%.1f\", \"tds\":\"%.2f\", \"coins\":\"%d\","
             "\"banknotes\":\"%d\", \"total_cash\":\"%d\", \"filter\":\"%s\", \"language\":\"%s\", \"sold_litres\":\"%.2f\", "
             "\"litres_price\":\"%d\", \"signal_quality\":\"%d\", \"amount_money\":\"%d\", \"status_atm\":\"%s\"}",
             imei,
             current_humidity,
             current_temperature,
             current_tds,
-            coins_count,
+			coins_count,
             banknotes_count,
             new_total,
 			date,
@@ -508,16 +532,17 @@ void publish_task(void *pvParameter)
             continue;
         }
 		//esp_task_wdt_reset();
+        // \"coins\":\"%d\",
         snprintf(json_data, needed + 1,
             "{\"imei\":\"%s\", \"humidity\":\"%.1f\", "
-            "\"temperature\":\"%.1f\", \"tds\":\"%.2f\", \"coins\":\"%d\", "
+            "\"temperature\":\"%.1f\", \"tds\":\"%.2f\", \"coins\":\"%d\","
             "\"banknotes\":\"%d\", \"total_cash\":\"%d\", \"filter\":\"%s\", \"language\":\"%s\", \"sold_litres\":\"%.2f\", "
             "\"litres_price\":\"%d\", \"signal_quality\":\"%d\",\"amount_money\":\"%d\", \"status_atm\":\"%s\"}",
             imei,
             current_humidity,
             current_temperature,
             current_tds,
-            coins_count,
+			coins_count,
             banknotes_count,
             new_total,
 			date,
@@ -859,7 +884,7 @@ void WIFI_task(void *pvParameters)
                                                        WIFI_CONNECTED_BIT | WIFI_FAIL_BIT,
                                                        pdTRUE,
                                                        pdFALSE,
-                                                       portMAX_DELAY);
+													   pdMS_TO_TICKS(45000));
 
                 if (bits & WIFI_CONNECTED_BIT) {
                     ESP_LOGI(TAG, "FSM: Wi-Fi успешно подключен.");
@@ -940,7 +965,7 @@ void WIFI_task(void *pvParameters)
 
                             EventBits_t bits = xEventGroupWaitBits(mqtt_events,
                                                                    MQTT_CONNECTED_BIT | MQTT_FAIL_BIT,
-                                                                   pdTRUE, pdFALSE, pdMS_TO_TICKS(20000));
+                                                                   pdTRUE, pdFALSE, pdMS_TO_TICKS(30000));
 
                             if (bits & MQTT_CONNECTED_BIT) {
                                 ESP_LOGI(TAG, "FSM: MQTT успешно подключен.");
@@ -1072,8 +1097,8 @@ extern "C" void app_main()
     wifi_driver_init_and_handlers();
 
     ESP_LOGI(TAG, "All systems initialized successfully");
-    xTaskCreatePinnedToCore(WIFI_task, "WIFI_task", 10000, NULL, 10, NULL, 1);
-    xTaskCreatePinnedToCore(&LCD_Task, "LCD_task", 10000 , NULL, 6, &lcd_task_handle, 1);
+    xTaskCreatePinnedToCore(WIFI_task, "WIFI_task", 15000, NULL, 10, NULL, 1);
+    xTaskCreatePinnedToCore(&LCD_Task, "LCD_task", 12000 , NULL, 6, &lcd_task_handle, 1);
     xTaskCreate(&DHT_task, "DHT_task", 4096, NULL, 2, &dht_task_handle);
     xTaskCreate(&TDS_task, "TDS_task", 4096, NULL, 2, &tds_task_handle); 
     //xTaskCreatePinnedToCore(&SIM800L_task, "SIM800L_task", 20000, NULL, 7, &sim800l_task_handle, 1);

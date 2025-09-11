@@ -14,15 +14,12 @@
 #define INACTIVITY_TIMEOUT_MS 180000
 
 
-// --- Пользовательские символы для индикатора Wi-Fi ---
 
-// Адреса в CGRAM (память символов)
 #define WIFI_SYMBOL_LEVEL_1 0
 #define WIFI_SYMBOL_LEVEL_2 1
 #define WIFI_SYMBOL_LEVEL_3 2
 #define WIFI_SYMBOL_NO_CONN 3
 
-// Символ: Wi-Fi, слабый сигнал (1 палочка)
 const uint8_t wifi_level_1[8] = {
     0b00000,
     0b00000,
@@ -34,7 +31,7 @@ const uint8_t wifi_level_1[8] = {
     0b00000
 };
 
-// Символ: Wi-Fi, средний сигнал (2 палочки)
+
 const uint8_t wifi_level_2[8] = {
     0b00000,
     0b00000,
@@ -46,7 +43,7 @@ const uint8_t wifi_level_2[8] = {
     0b00000
 };
 
-// Символ: Wi-Fi, сильный сигнал (3 палочки)
+
 const uint8_t wifi_level_3[8] = {
     0b11111,
     0b01110,
@@ -57,7 +54,6 @@ const uint8_t wifi_level_3[8] = {
     0b00100,
     0b00000
 };
-// Символ: Нет Wi-Fi (перечеркнутый) - можно создать свой вариант
 const uint8_t wifi_no_connection[8] = {
     0b10001,
     0b01010,
@@ -69,6 +65,8 @@ const uint8_t wifi_no_connection[8] = {
     0b00000
 };
 
+
+extern int new_calib_factor;
 static SemaphoreHandle_t lcd_mutex = NULL;
 char current_language[3] = "en";
 extern  int new_total;
@@ -359,11 +357,9 @@ void lcd_initialization_menu(){
 	if(strcmp(current_language, "uz") == 0){
 		lcd_display_string_utf8("Initializatsiya...");
 		lcd_set_cursor(3, 0);
-		vTaskDelay(pdMS_TO_TICKS(10));
-		sprintf(buffer_version, "Versiya: %.1f", version);
-		vTaskDelay(pdMS_TO_TICKS(10));
+		sprintf(buffer_version, "Flow: %d", new_calib_factor);
     	lcd_display_string(buffer_version);
-    	vTaskDelay(pdMS_TO_TICKS(10));
+    	vTaskDelay(pdMS_TO_TICKS(50));
 	}
 	else if(strcmp(current_language, "en") == 0){
 		lcd_display_string("Initialization...");
@@ -574,14 +570,13 @@ void show_balance_screen() {
 void inhibit_menu(){
 	lcd_clear();
 	lcd_set_cursor(1, 5);
-	while(1){
 		lcd_display_string("Waiting.");
 		vTaskDelay(0.2);
 		lcd_display_string("Waiting..");
 		vTaskDelay(0.2);
 		lcd_display_string("Waiting...");
 		vTaskDelay(0.2);
-	}
+
 }
 
 void online_payment_click(){
@@ -2021,7 +2016,7 @@ void menu_display(void) {
 						lcd_clear();
 						lcd_set_cursor(2, 0);
 			            char buffer4[20];
-			            lcd_display_string("Updating Firmware");
+			            lcd_display_string("Update Firmware");
 					}
 					else{
 						return;

@@ -20,6 +20,7 @@
 #include "esp_system.h"
 
 extern QueueHandle_t event_queue;
+int new_calib_factor;
 
 
 #define QUEUE_NAMESPACE "tx_queue"
@@ -2564,6 +2565,11 @@ void parse_incoming_json(const char *payload)
     
 
 
+    //////////////
+    if (cJSON_IsNumber(pulse_to_litr_item)) {
+            new_calib_factor = pulse_to_litr_item->valueint;
+            update_calibration_factor(new_calib_factor);
+    }
     ////////////////////////
     if(cJSON_IsString(update_firmware) && (update_firmware ->valuestring != NULL)){
 		if (strcmp(update_firmware->valuestring, "true") == 0) {
@@ -2651,7 +2657,7 @@ void parse_incoming_json(const char *payload)
     if(cJSON_IsString(start_button) && (start_button->valuestring != NULL)){
 		if(strcmp(start_button->valuestring, "true") == 0){
 			water_event_t event = EVENT_START_PUMP;
-    		xQueueSendFromISR(event_queue, &event, NULL);
+    		xQueueSend(event_queue, &event, 0);
     	}
 		else{
 			return;
@@ -2663,7 +2669,7 @@ void parse_incoming_json(const char *payload)
 	if(cJSON_IsString(stop_button) && (stop_button->valuestring != NULL)){
 		if(strcmp(stop_button->valuestring, "true") == 0){
 			water_event_t event = EVENT_STOP_PUMP;
-    		xQueueSendFromISR(event_queue, &event, NULL);
+    		xQueueSendFromISR(event_queue, &event, 0);
     	}
 		else{
 			return;
@@ -2673,7 +2679,7 @@ void parse_incoming_json(const char *payload)
     if(cJSON_IsString(ozon_button) && (ozon_button->valuestring != NULL)){
 		if(strcmp(ozon_button->valuestring, "true") == 0){
 			water_event_t event = EVENT_OZON_START;
-			xQueueSendFromISR(event_queue, &event, NULL);
+			xQueueSend(event_queue, &event, 0);
 		}
 		else{
 			return;
@@ -3396,6 +3402,46 @@ void load_apn_from_nvs() {
 
     nvs_close(handle);
 }
+// Функция для сохранения CALIBRATION_FACTOR в NVS
+void save_calibration_factor(int factor) {
+    nvs_handle_t my_handle;
+    esp_err_t err = nvs_open("storage", NVS_READWRITE, &my_handle);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Ошибка открытия NVS для сохранения калибровки: %s", esp_err_to_name(err));
+        return;
+    }
 
+    err = nvs_set_i32(my_handle, "calib_factor", factor);
+    if (err == ESP_OK) {
+        err = nvs_commit(my_handle);
+        if (err == ESP_OK) {
+            ESP_LOGI(TAG, "Новый CALIBRATION_FACTOR (%d) успешно сохранен в NVS.", factor);
+        } else {
+            ESP_LOGE(TAG, "Ошибка подтверждения записи CALIBRATION_FACTOR в NVS: %s", esp_err_to_name(err));
+        }
+    } else {
+        ESP_LOGE(TAG, "Ошибка записи CALIBRATION_FACTOR в NVS: %s", esp_err_to_name(err));
+    }
+    nvs_close(my_handle);
+}
+
+// Функция для загрузки CALIBRATION_FACTOR из NVS при старте
+void load_calibration_factor(void) {
+    nvs_handle_t my_handle;
+    esp_err_t err = nvs_open("storage", NVS_READONLY, &my_handle);
+    if (err == ESP_OK) {
+        int32_t saved_factor = 0;
+        err = nvs_get_i32(my_handle, "calib_factor", &saved_factor);
+        if (err == ESP_OK) {
+            CALIBRATION_FACTOR = saved_factor;
+            ESP_LOGI(TAG, "Загружен CALIBRATION_FACTOR из NVS: %d", CALIBRATION_FACTOR);
+        } else if (err == ESP_ERR_NVS_NOT_FOUND) {
+            ESP_LOGI(TAG, "CALIBRATION_FACTOR не найден в NVS. Используется значение по умолчанию: %d", CALIBRATION_FACTOR);
+        } else {
+            ESP_LOGE(TAG, "Ошибка чтения CALIBRATION_FACTOR из NVS: %s", esp_err_to_name(err));
+        }
+        nvs_close(my_handle);
+    }
+}
 
 
