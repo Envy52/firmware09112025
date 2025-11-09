@@ -31,6 +31,16 @@ extern char apn_pass[32];
 #define MQTT_PASSWORD "1e[WKX30B[bK"
 
 
+typedef enum {
+    PAYMENT_SOURCE_UNDEFINED, 
+    PAYMENT_SOURCE_CASH, 
+    PAYMENT_SOURCE_DISTANT,     
+    PAYMENT_SOURCE_EWALLET    
+} payment_source_t;
+
+/*volatile payment_source_t current_payment_source = PAYMENT_SOURCE_UNDEFINED;
+volatile int session_ewallet_amount = 0;*/
+
 void sim800l_uart_init(void);
 void check_inhibit_on_boot();
 bool send_at_command_true(const char *cmd, char *response, int resp_sz, int tout_ms, const char *expect);

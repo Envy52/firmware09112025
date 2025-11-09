@@ -23,6 +23,21 @@ struct BanknoteCounts {
     int count_100000;
     int count_200000;
 };
+typedef enum {
+	STATE_INIT = 0,
+	STATE_WAIT_ENABLE_CONFIRMATION,
+	STATE_POWER_ON,
+	STATE_INSERT,
+	STATE_ESCROW_VALIDATED,
+	STATE_STACKING,
+	STATE_REJECTING,
+	STATE_ERROR,
+	STATE_ENABLE_INSERT,
+	STATE_DISABLE_INSERT,
+	STATE_RESET
+} bill_acceptor_state_t;
+
+
 
 
 void bill_acceptor_task(void *pvParameters);

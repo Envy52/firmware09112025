@@ -13,7 +13,7 @@
 #define OZON_TIMER_DURATION 10
 #define INACTIVITY_TIMEOUT_MS 180000
 
-
+extern int CALIBRATION_FACTOR;
 
 #define WIFI_SYMBOL_LEVEL_1 0
 #define WIFI_SYMBOL_LEVEL_2 1
@@ -177,8 +177,8 @@ void lcd_load_custom_char(uint8_t location, const uint8_t *charmap) {
 
 
 void lcd_create_custom_chars(void) {
-    lcd_load_custom_char(WIFI_SYMBOL_LEVEL_1, wifi_level_1);
-    lcd_load_custom_char(WIFI_SYMBOL_LEVEL_2, wifi_level_2);
+    /*lcd_load_custom_char(WIFI_SYMBOL_LEVEL_1, wifi_level_1);
+    lcd_load_custom_char(WIFI_SYMBOL_LEVEL_2, wifi_level_2);*/
     lcd_load_custom_char(WIFI_SYMBOL_LEVEL_3, wifi_level_3);
     lcd_load_custom_char(WIFI_SYMBOL_NO_CONN, wifi_no_connection);
 }
@@ -210,7 +210,7 @@ esp_err_t lcd_send_byte(uint8_t data, uint8_t mode) {
 
         i2c_master_stop(cmd);
 
-        err = i2c_master_cmd_begin(I2C_MASTER_NUM, cmd, 1000 / portTICK_PERIOD_MS);
+        err = i2c_master_cmd_begin(I2C_MASTER_NUM, cmd, 2000 / portTICK_PERIOD_MS);
 
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "Ошибка передачи I2C: %s", esp_err_to_name(err));
@@ -261,26 +261,22 @@ esp_err_t lcd_init(void) {
 		}
 	}
     ESP_ERROR_CHECK(i2c_master_init());
-
+    vTaskDelay(pdMS_TO_TICKS(50));
+    ESP_ERROR_CHECK(lcd_send_byte(0x33, LCD_CMD));
+    vTaskDelay(pdMS_TO_TICKS(50));
+    ESP_ERROR_CHECK(lcd_send_byte(0x32, LCD_CMD));
+    vTaskDelay(pdMS_TO_TICKS(50));
+    ESP_ERROR_CHECK(lcd_send_byte(0x28, LCD_CMD));
+    vTaskDelay(pdMS_TO_TICKS(50));
+    ESP_ERROR_CHECK(lcd_send_byte(0x0C, LCD_CMD));
+    vTaskDelay(pdMS_TO_TICKS(50));
+    ESP_ERROR_CHECK(lcd_send_byte(0x06, LCD_CMD));
+    vTaskDelay(pdMS_TO_TICKS(50));
+    ESP_ERROR_CHECK(lcd_send_byte(0x01, LCD_CMD));
     vTaskDelay(pdMS_TO_TICKS(50));
 
-
-    ESP_ERROR_CHECK(lcd_send_byte(0x33, LCD_CMD));
-    vTaskDelay(pdMS_TO_TICKS(5));
-    ESP_ERROR_CHECK(lcd_send_byte(0x32, LCD_CMD));
-    vTaskDelay(pdMS_TO_TICKS(1));
-
-
-    ESP_ERROR_CHECK(lcd_send_byte(0x28, LCD_CMD));
-    vTaskDelay(pdMS_TO_TICKS(1));
-    ESP_ERROR_CHECK(lcd_send_byte(0x0C, LCD_CMD));
-    vTaskDelay(pdMS_TO_TICKS(1));
-    ESP_ERROR_CHECK(lcd_send_byte(0x06, LCD_CMD));
-    vTaskDelay(pdMS_TO_TICKS(1));
-    ESP_ERROR_CHECK(lcd_send_byte(0x01, LCD_CMD));
-    vTaskDelay(pdMS_TO_TICKS(5));
-
     lcd_create_custom_chars();
+    vTaskDelay(pdMS_TO_TICKS(50));
 
     return ESP_OK;
 }
@@ -308,6 +304,25 @@ esp_err_t lcd_init(void) {
 }*/
 
 void lcd_display_network_status(void) {
+    static int last_network_status = -1;
+    int current_network_status = wifi_mqtt_is_connected() ? 1 : 0;
+    if (current_network_status == last_network_status) {
+        return;
+    }
+    lcd_set_cursor(0, 19);
+    if (current_network_status == 1) {
+        lcd_send_byte(WIFI_SYMBOL_LEVEL_3, LCD_CHR);
+    } else {
+        lcd_send_byte(WIFI_SYMBOL_NO_CONN, LCD_CHR);
+    }
+    last_network_status = current_network_status;
+}
+void lcd_clear_network_status(void) {
+    lcd_set_cursor(0, 19);
+    lcd_send_byte(' ', LCD_CHR); // Очистка позиции символа Wi-Fi
+}
+
+/*void lcd_display_network_status(void) {
     lcd_set_cursor(0, 19);
 
     if (wifi_mqtt_is_connected()) {
@@ -315,7 +330,35 @@ void lcd_display_network_status(void) {
     } else {
         lcd_send_byte(WIFI_SYMBOL_NO_CONN, LCD_CHR);
     }
-}
+}*/
+/*void lcd_display_network_status(void) {
+    // Статическая переменная для хранения предыдущего состояния.
+    // -1 означает "неизвестно", 0 - "нет сети", 1 - "есть сеть".
+    static int last_network_status = -1;
+
+    // 1. Определяем ТЕКУЩЕЕ состояние сети
+    int current_network_status = wifi_mqtt_is_connected() ? 1 : 0;
+
+    // 2. Сравниваем текущее состояние с предыдущим
+    if (current_network_status == last_network_status) {
+        // Состояние не изменилось, ничего не делаем.
+        return;
+    }
+
+    // 3. Состояние ИЗМЕНИЛОСЬ. Рисуем новый символ.
+    lcd_set_cursor(0, 19);
+
+    if (current_network_status == 1) {
+        // Есть подключение
+        lcd_send_byte(WIFI_SYMBOL_LEVEL_3, LCD_CHR);
+    } else {
+        // Нет подключения
+        lcd_send_byte(WIFI_SYMBOL_NO_CONN, LCD_CHR);
+    }
+
+    // 4. Запоминаем новое состояние как "предыдущее" для следующей проверки
+    last_network_status = current_network_status;
+}*/
 
 void lcd_display_string_utf8(const char *str) {
     static int8_t utf_hi_char = -1;
@@ -581,7 +624,6 @@ void inhibit_menu(){
 
 void online_payment_click(){
 	//lcd_clear();
-	vTaskDelay(pdMS_TO_TICKS(1000)); 
 	lcd_set_cursor(0, 0);
 	lcd_display_string("Click orqali to'lov:");
 	vTaskDelay(pdMS_TO_TICKS(500)); 
@@ -840,8 +882,7 @@ void lcd_set_menu_state(menu_state_t state) {
     if (current_menu_state != state) {
         current_menu_state = state;
         vTaskDelay(pdMS_TO_TICKS(200));
-        //lcd_clear();
-        menu_display(); // Перерисовываем меню
+        menu_display(); 
     }
 }
 
@@ -875,22 +916,25 @@ void lcd_show_zero_cash(void) {
 
 void menu_display(void) {
 
-	lcd_display_network_status();
+	//lcd_display_network_status();
 	if (current_menu_state == MENU_OZON) {
 	    return;  
 	}
+    if (previous_state == MENU_IDLE && current_menu_state != MENU_IDLE) {
+        lcd_clear_network_status();
+    }
 
     if (previous_state != current_menu_state) 
     {
         if (current_menu_state != MENU_IDLE && current_menu_state != MENU_PAYMENT) {
             for (int i = 0; i < 4; i++) {
                 lcd_display_string_clean(i, "");  
-                vTaskDelay(pdMS_TO_TICKS(300)); 
+                vTaskDelay(pdMS_TO_TICKS(100)); 
             }
         } else if(current_menu_state == MENU_PAYMENT){
             for (int i = 0; i < 4; i++) {
-                lcd_display_string_clean(i, "                    ");
-                vTaskDelay(pdMS_TO_TICKS(320));
+                lcd_display_string_clean(i, "");
+                vTaskDelay(pdMS_TO_TICKS(100));
             }
         }
 
@@ -904,7 +948,7 @@ void menu_display(void) {
 		char buffer4[21];
 		char buffer5[21];
         case MENU_IDLE:
-			
+			lcd_display_network_status();
 			if (strcmp(current_language, "tr") == 0) {
 			    snprintf(line0, sizeof(line0), "   Aqua-Vita %s        ", last_4_digits);
 			    snprintf(line1, sizeof(line1), "   Fiyat: %d TL/L", litres_price);

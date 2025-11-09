@@ -18,6 +18,13 @@
 #include "bill_acceptor_ict104u.h"
 #include "header/mqtt_manager.h"
 #include "esp_system.h"
+#include "bill_acceptor_ict104u.h"
+
+extern bill_acceptor_state_t current_state;
+
+volatile payment_source_t current_payment_source = PAYMENT_SOURCE_UNDEFINED;
+volatile int session_ewallet_amount = 0;
+
 
 extern QueueHandle_t event_queue;
 int new_calib_factor;
@@ -125,11 +132,6 @@ bool sim800l_get_imei_and_shutdown(char* imei_buffer, size_t buffer_size)
 {
     char response[256];
 
-    // Включаем модем (если он управляется по питанию) или выводим из сброса
-    // gpio_set_level(POWER_KEY_PIN, 1);
-    // vTaskDelay(pdMS_TO_TICKS(1000));
-    // gpio_set_level(POWER_KEY_PIN, 0);
-
     ESP_LOGI(TAG, "Включаем SIM800L для получения IMEI...");
 
     int retries = 10;
@@ -210,27 +212,40 @@ static void send_puback(uint16_t packet_id)
 }
 
 
-void send_transaction_message_epay(int transaction_amount) {
+void send_transaction_message_epay(int transaction_amount, int transaction_id) {
     //sum_totalcash = sum_totalcash + transaction_amount;
     /*esp_err_t err = store_sum_totalcash(sum_totalcash);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Failed to store sum_totalcash in NVS!");
     }*/
-
+    
+    /*const char* type_cash_str;
+    int report_amount;*/
     const char* money_source_str = "{}";
+    const char* type_cash_str;
+    int report_amount;
+    
+    switch (current_payment_source) {
+        case PAYMENT_SOURCE_EWALLET:
+        	default:
+        	type_cash_str = "e-wallet"; 
+            report_amount = session_ewallet_amount;
+            strcpy(money_source_str, "{}");
+    }
 
     float liters_sold_for_this_report = 0.0f;
     float dispensed_liters_for_this_report = 0.0f;
 
     char *topic_buffer = NULL;
     char *json_data = NULL;
+    
 
     int topic_len = snprintf(NULL, 0, "%s", MQTT_TRANSACTION_TOPIC) + 1;
     topic_buffer = malloc(topic_len);
 
     int json_len = snprintf(NULL, 0,
-        "{\"aquabox\":\"%s\", \"amount\":%d, \"liters_sold\":%.2f, \"dispensed_liters\":%.2f, \"amount_money\":%d, \"type_cash\":\"e-wallet\", \"money_source\":%s}",
-        imei, transaction_amount, liters_sold_for_this_report, dispensed_liters_for_this_report, sum_totalcash, money_source_str) + 1;
+        "{\"aquabox\":\"%s\", \"amount\":%d, \"liters_sold\":%.2f, \"dispensed_liters\":%.2f, \"amount_money\":%d, \"trans_id\":%d, \"type_cash\":\"e-wallet\", \"money_source\":%s}",
+        imei, transaction_amount, liters_sold_for_this_report, dispensed_liters_for_this_report, sum_totalcash, transaction_id, money_source_str) + 1;
     json_data = malloc(json_len);
 
     if (!topic_buffer || !json_data) {
@@ -242,8 +257,8 @@ void send_transaction_message_epay(int transaction_amount) {
 
     snprintf(topic_buffer, topic_len, "%s", MQTT_TRANSACTION_TOPIC);
     snprintf(json_data, json_len,
-        "{\"aquabox\":\"%s\", \"amount\":%d, \"liters_sold\":%.2f, \"dispensed_liters\":%.2f, \"amount_money\":%d, \"type_cash\":\"e-wallet\", \"money_source\":%s}",
-        imei, transaction_amount, liters_sold_for_this_report, dispensed_liters_for_this_report, sum_totalcash, money_source_str);
+        "{\"aquabox\":\"%s\", \"amount\":%d, \"liters_sold\":%.2f, \"dispensed_liters\":%.2f, \"amount_money\":%d, \"trans_id\":%d, \"type_cash\":\"e-wallet\", \"money_source\":%s}",
+        imei, transaction_amount, liters_sold_for_this_report, dispensed_liters_for_this_report, sum_totalcash, transaction_id, money_source_str);
 
     ESP_LOGI(TAG, "Sending e-pay transaction message to topic: %s", topic_buffer);
     ESP_LOGI(TAG, "Payload: %s", json_data);
@@ -294,6 +309,98 @@ void send_transaction_puback(){
 }
 
 void send_transaction_message() {
+    ESP_LOGI(TAG, "Финализация транзакции: sold_litres=%.2f, dispensed_liters=%.2f",
+             sold_litres, dispensed_liters);
+
+    const char* type_cash_str;
+    int report_amount;
+    char money_source_str[512];
+
+    switch (current_payment_source) {
+        case PAYMENT_SOURCE_DISTANT:
+            ESP_LOGI(TAG, "Тип транзакции: БЕЗНАЛ");
+            type_cash_str = "distance"; 
+            report_amount = session_ewallet_amount;
+            strcpy(money_source_str, "{}");
+            break;
+        case PAYMENT_SOURCE_EWALLET:
+        	type_cash_str = "e-wallet"; 
+            report_amount = session_ewallet_amount;
+            strcpy(money_source_str, "{}");
+            break;
+
+        case PAYMENT_SOURCE_CASH:
+        default: 
+            ESP_LOGI(TAG, "Тип транзакции: НАЛИЧНЫЕ");
+            type_cash_str = "cash";
+            report_amount = new_total;
+
+            if (new_total > 0) {
+                sum_totalcash = sum_totalcash + new_total;
+                esp_err_t err = store_sum_totalcash(sum_totalcash);
+                if (err != ESP_OK) {
+                    ESP_LOGE(TAG, "Не удалось сохранить sum_totalcash в NVS!");
+                }
+                ESP_LOGI(TAG, "Счетчик инкассации обновлен на %d. Новое значение: %d", new_total, sum_totalcash);
+            }
+
+            struct BanknoteCounts banknote_details;
+            get_ict104u_banknote_details(&banknote_details);
+            strcpy(money_source_str, "{");
+            char temp_str[64];
+            bool first_entry = true;
+
+            if (banknote_details.count_1000 > 0)   { snprintf(temp_str, sizeof(temp_str), "\"banknote_1000\":%d", banknote_details.count_1000); strcat(money_source_str, temp_str); first_entry = false; }
+            if (banknote_details.count_2000 > 0)   { if (!first_entry) strcat(money_source_str, ","); snprintf(temp_str, sizeof(temp_str), "\"banknote_2000\":%d", banknote_details.count_2000); strcat(money_source_str, temp_str); first_entry = false; }
+            if (banknote_details.count_5000 > 0)   { if (!first_entry) strcat(money_source_str, ","); snprintf(temp_str, sizeof(temp_str), "\"banknote_5000\":%d", banknote_details.count_5000); strcat(money_source_str, temp_str); first_entry = false; }
+            if (banknote_details.count_10000 > 0)  { if (!first_entry) strcat(money_source_str, ","); snprintf(temp_str, sizeof(temp_str), "\"banknote_10000\":%d", banknote_details.count_10000); strcat(money_source_str, temp_str); first_entry = false; }
+            if (banknote_details.count_20000 > 0)  { if (!first_entry) strcat(money_source_str, ","); snprintf(temp_str, sizeof(temp_str), "\"banknote_20000\":%d", banknote_details.count_20000); strcat(money_source_str, temp_str); first_entry = false; }
+            if (banknote_details.count_50000 > 0)  { if (!first_entry) strcat(money_source_str, ","); snprintf(temp_str, sizeof(temp_str), "\"banknote_50000\":%d", banknote_details.count_50000); strcat(money_source_str, temp_str); first_entry = false; }
+            if (banknote_details.count_100000 > 0) { if (!first_entry) strcat(money_source_str, ","); snprintf(temp_str, sizeof(temp_str), "\"banknote_100000\":%d", banknote_details.count_100000); strcat(money_source_str, temp_str); first_entry = false; }
+            if (banknote_details.count_200000 > 0) { if (!first_entry) strcat(money_source_str, ","); snprintf(temp_str, sizeof(temp_str), "\"banknote_200000\":%d", banknote_details.count_200000); strcat(money_source_str, temp_str); first_entry = false; }
+            strcat(money_source_str, "}");
+            break;
+    }
+
+    char *json_data = NULL;
+    
+    char trans_id_json_part[80] = ""; 
+
+    if ((current_payment_source == PAYMENT_SOURCE_EWALLET || current_payment_source == PAYMENT_SOURCE_DISTANT) && strlen(transaction_id) > 0) {
+        snprintf(trans_id_json_part, sizeof(trans_id_json_part), "\"trans_id\":\"%s\",", transaction_id);
+    }
+    int json_len = snprintf(NULL, 0,
+        "{\"aquabox\":\"%s\", \"amount\":%d, \"liters_sold\":%.2f, \"dispensed_liters\":%.2f, \"amount_money\":%d,%s\"type_cash\":\"%s\", \"money_source\":%s}",
+        imei, report_amount, sold_litres, dispensed_liters, sum_totalcash, trans_id_json_part, type_cash_str, money_source_str) + 1;
+    
+    json_data = malloc(json_len);
+
+
+    snprintf(json_data, json_len,
+        "{\"aquabox\":\"%s\", \"amount\":%d, \"liters_sold\":%.2f, \"dispensed_liters\":%.2f, \"amount_money\":%d,%s\"type_cash\":\"%s\", \"money_source\":%s}",
+        imei, report_amount, sold_litres, dispensed_liters, sum_totalcash, trans_id_json_part, type_cash_str, money_source_str);
+
+    ESP_LOGI(TAG, "Финальный JSON для отправки: %s", json_data);
+
+    add_transaction_to_queue(json_data);
+
+    free(json_data);
+}
+/*void send_transaction_message() {
+	switch (current_payment_source) {
+        case PAYMENT_SOURCE_EWALLET:
+            ESP_LOGI(TAG, "Тип транзакции: БЕЗНАЛ");
+            type_cash_str = "distant"; 
+            report_amount = session_ewallet_amount; 
+            strcpy(money_source_str, "{}");         
+            break;
+
+        case PAYMENT_SOURCE_CASH:
+        default: 
+            ESP_LOGI(TAG, "Тип транзакции: НАЛИЧНЫЕ");
+            type_cash_str = "cash";
+            report_amount = new_total; 
+            
     int final_new_total = new_total;
     float final_sold_litres = sold_litres;
     float final_dispensed_liters = dispensed_liters;
@@ -358,7 +465,7 @@ void send_transaction_message() {
 
     free(json_data);
     free(topic_buffer);
-}
+}*/
 
 /*void send_transaction_message() {
     sum_totalcash = sum_totalcash + new_total;
@@ -2325,7 +2432,7 @@ void parse_incoming_payment(const char *payload) {
     if (cJSON_IsString(system) && system->valuestring != NULL) {
         bool valid_system = false;
 
-        send_transaction_puback();
+        //send_transaction_puback();
 
         if (strcmp(system->valuestring, "uzumbank") == 0) {
             valid_system = true;
@@ -2351,7 +2458,7 @@ void parse_incoming_payment(const char *payload) {
         if(cJSON_IsString(trans_id) && (trans_id -> valuestring!= NULL)){
         	snprintf(transaction_id, sizeof(transaction_id), "%s", trans_id->valuestring);
         	ESP_LOGI(TAG, "Получен ID транзакия %s", transaction_id);
-        	send_transaction_puback();
+        	//send_transaction_puback();
         }
         else{
         	ESP_LOGI(TAG, "неверного типа trans_id");
@@ -2362,7 +2469,11 @@ void parse_incoming_payment(const char *payload) {
             added_cash = amount->valueint;
 
             if (added_cash > 0) {
-                ESP_LOGI(TAG, "💰 Пополнение счёта на %d", added_cash);
+                ESP_LOGI(TAG, "Пополнение счёта на %d", added_cash);
+                
+                current_payment_source = PAYMENT_SOURCE_EWALLET;
+                session_ewallet_amount += added_cash; 
+                ESP_LOGI(TAG, "Источник платежа для сессии установлен: БЕЗНАЛ. Сумма безнала: %d", session_ewallet_amount);
 
                 deposit_cash += added_cash;
                 total_cash = deposit_cash - spent_cash;
@@ -2378,7 +2489,7 @@ void parse_incoming_payment(const char *payload) {
                     ESP_LOGI(TAG, "Обновлено remaining_liters: %.2f L (sold_litres=%.2f)", remaining_liters, sold_litres);
                 }
 
-                send_transaction_message_epay(added_cash);
+                //send_transaction_message_epay(added_cash, transaction_id);
 
                 lcd_set_menu_state(MENU_PAYMENT);
                 ESP_LOGI(TAG, "Переключение на MENU_PAYMENT (deposit_cash=%d, total_cash=%d)", deposit_cash, total_cash);
@@ -2504,6 +2615,7 @@ void check_inhibit_on_boot()
         ESP_LOGW(TAG, "Inhibit mode ON -> Machine locked");
 
         gpio_set_level(ENABLE_PIN, 1);
+        send_command(0x02);
         lcd_set_menu_state(MENU_INHIBIT);
 
         while (load_inhibit_flag()) {
@@ -2561,6 +2673,7 @@ void parse_incoming_json(const char *payload)
     cJSON *ozon_button = cJSON_GetObjectItemCaseSensitive(root, "ozon_button");
     cJSON *encashment_confirmed = cJSON_GetObjectItemCaseSensitive(root, "encashment_confirmed");
     cJSON *version = cJSON_GetObjectItemCaseSensitive(root, "version");
+    cJSON *bill_restart = cJSON_GetObjectItemCaseSensitive(root, "bill_restart");
     int pulse_to_litr = CALIBRATION_FACTOR;
     
 
@@ -2675,6 +2788,19 @@ void parse_incoming_json(const char *payload)
 			return;
 		}
 	}
+	
+	if(cJSON_IsString(bill_restart) && bill_restart->valuestring != NULL){
+		if(strcmp(bill_restart->valuestring, "true") == 0){
+			current_state = STATE_RESET;
+		}
+		else{
+			return;
+		}
+		
+	}
+	
+	
+	/////////////
     
     if(cJSON_IsString(ozon_button) && (ozon_button->valuestring != NULL)){
 		if(strcmp(ozon_button->valuestring, "true") == 0){
@@ -2738,6 +2864,9 @@ void parse_incoming_json(const char *payload)
            xTimerReset(inactivity_timer, 0);
         }
         if (added_cash > 0) {
+			current_payment_source = PAYMENT_SOURCE_DISTANT;
+            session_ewallet_amount += added_cash;
+            ESP_LOGI(TAG, "Источник платежа для сессии установлен: БЕЗНАЛ (Ozon). Сумма безнала: %d", session_ewallet_amount);
 			ozon_allowed = true;
             ESP_LOGI(TAG, "Пополнение счёта на %d", added_cash);
 
@@ -2788,6 +2917,7 @@ void parse_incoming_json(const char *payload)
     if (cJSON_IsString(inhibit) && inhibit->valuestring != NULL) {
     if (strcmp(inhibit->valuestring, "on") == 0) {
         gpio_set_level(ENABLE_PIN, 1);
+        send_command(0x02);
         lcd_set_menu_state(MENU_INHIBIT);
         save_inhibit_flag(true);  
         vTaskDelay(pdMS_TO_TICKS(3000));
@@ -2795,6 +2925,8 @@ void parse_incoming_json(const char *payload)
     }
     else if (strcmp(inhibit->valuestring, "off") == 0) {
         gpio_set_level(ENABLE_PIN, 0);
+        water_event_t event = EVENT_RESET_ATM;
+        xQueueSend(event_queue, &event, 0);
         lcd_set_menu_state(MENU_IDLE);
         save_inhibit_flag(false);  
     }
@@ -2802,8 +2934,8 @@ void parse_incoming_json(const char *payload)
 
 	///////////////////////////////
 	if(cJSON_IsString(encashment) && encashment->valuestring != NULL){
-		if(strcmp(encashment->valuestring, "true") == 0){
-			//reset_sum_totalcash();
+		if(strcmp(encashment->valuestring, "on") == 0){
+			reset_sum_totalcash();
 			lcd_set_menu_state(MENU_INCASHMENT);
 			vTaskDelay(pdMS_TO_TICKS(2000));
 			lcd_set_menu_state(MENU_IDLE);

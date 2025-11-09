@@ -46,7 +46,7 @@ typedef enum {
 
 
 
-typedef enum {
+/*typedef enum {
 	STATE_INIT = 0,
 	STATE_WAIT_ENABLE_CONFIRMATION,
 	STATE_POWER_ON,
@@ -60,7 +60,7 @@ typedef enum {
 	STATE_RESET
 } bill_acceptor_state_t;
 
-
+*/
 
 #define TAG "ICT104U"
 
@@ -71,6 +71,7 @@ volatile bool bill_sensor_problem = false;
 volatile bool bill_stacker_open_problem = false;
 
 volatile unsigned int total_bills;
+bill_acceptor_state_t current_state = STATE_INIT;
 
 void send_command(uint8_t cmd) {
     uart_write_bytes(UART_PORT_NUM, (const char *)&cmd, 1);
@@ -137,7 +138,7 @@ void trigger_bill_acceptor_reset(void) {
 
 void state_billacceptor(void) {
 	uint32_t uzs_bill_value = 0;
-	bill_acceptor_state_t current_state = STATE_INIT;
+	//bill_acceptor_state_t current_state = STATE_INIT;
 	int power_on_attempts = 0;
 
 	int inhibit_retry_count = 0;
@@ -156,7 +157,8 @@ void state_billacceptor(void) {
 	while (1) {
 		if (g_reset_bill_acceptor) {
 		    ESP_LOGW(TAG, "External reset triggered! Moving to STATE_RESET.");
-		    current_state = STATE_RESET;
+		    current_state = STATE_ENABLE_INSERT;
+		    //current_state = STATE_RESET;
 		    g_reset_bill_acceptor = false;
 		}
 
@@ -177,7 +179,7 @@ void state_billacceptor(void) {
 				bill_jam = false;
 				bill_sensor_problem = false;
 				bill_stacker_open_problem = false;
-				bill_acceptor_inhibit_status = true;
+				bill_acceptor_inhibit_status = false;
 				vTaskDelay(pdMS_TO_TICKS(500));
 				current_state = STATE_POWER_ON;
 				break;
@@ -204,7 +206,7 @@ void state_billacceptor(void) {
 
 				if (!signal_received) {
 					power_on_attempts++;
-					if (power_on_attempts >= 5) {
+					if (power_on_attempts >= 3) {
 						ESP_LOGE(TAG, "Failed to get Power On signal after 5 attempts. Triggering a full reset.");
 						current_state = STATE_RESET;
 					}

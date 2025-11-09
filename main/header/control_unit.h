@@ -58,6 +58,7 @@ void update_total_cash();
 
 
 void control_unit_init(void);
+void check_registration();
 void mqtt_poll_and_dispatch(void);
 void inactivity_display_callback(TimerHandle_t xTimer);
 void mqtt_watchdog_callback(TimerHandle_t xTimer);

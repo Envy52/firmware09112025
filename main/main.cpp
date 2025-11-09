@@ -34,7 +34,7 @@ extern char current_language[3];
 extern EventGroupHandle_t wifi_event_group;
 extern const int WIFI_CONNECTED_BIT;
 extern const int WIFI_FAIL_BIT;
-
+extern bool ozon_active;
 
 
 volatile bool terminate_transaction_error_task = false;
@@ -123,8 +123,8 @@ typedef enum {
 } network_init_state_t;
 
 
-#define MAX_RETRIES 5
-#define RETRY_DELAY_MS 5000
+#define MAX_RETRIES 50
+#define RETRY_DELAY_MS 20000
 
 
 #define TOPIC_SIZE 128
@@ -207,41 +207,18 @@ void LCD_Task(void *pvParameter) {
 	    new_total =  banknotes;
 	    ESP_LOGI(TAG, "update_total_cash: banknotes=%d, old total=%d, new_total=%d", // \"coins\":\"%d\",
 	             banknotes, total_cash, new_total); //coins,
-	    //update_total_cash();
         menu_display();
         minutes_of_updates++;
         vTaskDelay(pdMS_TO_TICKS(30)); 
         switch (current_menu_state) {
-			/*case MENU_FILL:
-				ESP_LOGI("LCD_Task", "Displaying MENU_FILL for 5 seconds...");
-				vTaskDelay(pdMS_TO_TICKS(5000));
-
-				if (current_menu_state == MENU_FILL) {
-					ESP_LOGI("LCD_Task", "Transitioning from FILL to THANK YOU");
-					lcd_set_menu_state(MENU_THANK);
-				}
-					break;
-
-			case MENU_THANK:
-				ESP_LOGI("LCD_Task", "Displaying MENU_THANK for 3 seconds...");
-				vTaskDelay(pdMS_TO_TICKS(3000));
-
-				if (current_menu_state == MENU_THANK) {
-					ESP_LOGI("LCD_Task", "Session UI finished. Sending RESET_ATM event.");
-					water_event_t event = EVENT_RESET_ATM;
-					xQueueSend(event_queue, &event, 0);
-
-					lcd_set_menu_state(MENU_IDLE);
-				}
-			break;*/
             case MENU_IDLE:
-                vTaskDelay(pdMS_TO_TICKS(1000));
+                vTaskDelay(pdMS_TO_TICKS(3000));
                 break;
             case MENU_PAYMENT:
                 vTaskDelay(pdMS_TO_TICKS(100));
                 break;
             case MENU_RUNNING:
-                vTaskDelay(pdMS_TO_TICKS(200));
+                vTaskDelay(pdMS_TO_TICKS(50));
                 break;
             case MENU_THANK:
             	vTaskDelay(pdMS_TO_TICKS(3000));
@@ -250,7 +227,7 @@ void LCD_Task(void *pvParameter) {
                 vTaskDelay(pdMS_TO_TICKS(1000));
                 break;
             case MENU_FILL:
-            	vTaskDelay(pdMS_TO_TICKS(3000));
+            	vTaskDelay(pdMS_TO_TICKS(2000));
                 break;
             default:
                 vTaskDelay(pdMS_TO_TICKS(1000));
@@ -413,105 +390,35 @@ void publish_task(void *pvParameter)
                 vTaskDelay(pdMS_TO_TICKS(2000));
             }
         }
-                /*if (wifi_mqtt_is_connected()) {
-                    char *pending_tx = load_first_transaction_from_queue();
-                    if (pending_tx) {
-                        ESP_LOGI(TAG, "Найдена транзакция, попытка отправки #%d: %s", pending_tx_retry_count + 1, pending_tx);
-
-                        if (wifi_mqtt_publish(MQTT_TRANSACTION_TOPIC, pending_tx, 0) == ESP_OK) {
-
-                            ESP_LOGI(TAG, "Транзакция успешно отправлена. Удаляем из очереди.");
-                            delete_first_transaction_from_queue();
-                            pending_tx_retry_count = 0;
-                        } else {
-                            pending_tx_retry_count++;
-                            ESP_LOGE(TAG, "Не удалось отправить транзакцию. Количество попыток: %d.", pending_tx_retry_count);
-
-
-                            if (pending_tx_retry_count >= 1) {
-                                 ESP_LOGE(TAG, "Транзакция удалена из очереди после %d неудачных попыток", pending_tx_retry_count);
-                                 delete_first_transaction_from_queue();
-                                 pending_tx_retry_count = 0;
-                            }
-                        }
-                        free(pending_tx);
-                        vTaskDelay(pdMS_TO_TICKS(2000));
-                    }
-                }*/
-        /*if (wifi_mqtt_is_connected()){
-        	char *pending_tx = load_first_transaction_from_queue();
-        	if(pending_tx){
-        		ESP_LOGI(TAG, "Найдена транзакция, отправка: %s", pending_tx);
-
-        		if(wifi_mqtt_publish(MQTT_TRANSACTION_TOPIC, pending_tx, 1)){
-        			ESP_LOGI(TAG, "Транзакция отправлена, удаляем из очереди.");
-
-        			delete_first_transaction_from_queue();
-        		}
-        		else{
-        			ESP_LOGW(TAG, "Ошибка в отправке транзакции");
-        		}
-        		free(pending_tx);
-        	}
-        }*/
-        ////Все правильно!!!!!!
-        /*char *pending_tx = load_first_transaction_from_queue();
-
-        if (pending_tx) {
-            char topic_buf[64];
-            snprintf(topic_buf, sizeof(topic_buf), "%s", MQTT_TRANSACTION_TOPIC);
-
-            if (mqtt_publish(topic_buf, pending_tx)) {
-                ESP_LOGI(TAG, "SUCCESS: Transaction confirmed. Deleting from queue.");
-                delete_first_transaction_from_queue();
-                pending_tx_retry_count = 0;
-            } else {
-                pending_tx_retry_count++;
-                ESP_LOGE(TAG, "FAILURE: Transaction publish failed. Attempt #%d.", pending_tx_retry_count);
-
-                if (pending_tx_retry_count >= 2) {
-                     ESP_LOGE(TAG, "Transaction deleted from queue after %d failed attempts to unblock others.", pending_tx_retry_count);
-                     delete_first_transaction_from_queue();
-                     pending_tx_retry_count = 0;
-                }
-            }
-
-            free(pending_tx);
-            vTaskDelay(pdMS_TO_TICKS(5000));
-            continue;
-        } else {
-            pending_tx_retry_count = 0;
-        }*/
         
         //g_sim800_signal_dbm = sim800_quality_of_signal();
-        int coins_count = coin_counter_get_total();
+        //int coins_count = coin_counter_get_total();
         //Pulse Mode
         //volatile int banknotes_count = bill_counter_get_total();
 
         //ICT104U Mode
         volatile int banknotes_count = get_ict104u_total_bills();
-        new_total = coins_count + banknotes_count; //coins_count +
+        new_total = banknotes_count; //coins_count +
 
-        float sold_litres = (litres_price > 0) ? (float)total_cash / litres_price : 0.0f;
+        float sold_litres_json = (litres_price > 0) ? (float)total_cash / litres_price : 0.0f;
         //esp_task_wdt_reset();
 
 
         //\"coins\":\"%d\",
         int needed = snprintf(NULL, 0,
             "{\"imei\":\"%s\", \"humidity\":\"%.1f\", "
-            "\"temperature\":\"%.1f\", \"tds\":\"%.2f\", \"coins\":\"%d\","
+            "\"temperature\":\"%.1f\", \"tds\":\"%.2f\", "
             "\"banknotes\":\"%d\", \"total_cash\":\"%d\", \"filter\":\"%s\", \"language\":\"%s\", \"sold_litres\":\"%.2f\", "
             "\"litres_price\":\"%d\", \"signal_quality\":\"%d\", \"amount_money\":\"%d\", \"status_atm\":\"%s\"}",
             imei,
             current_humidity,
             current_temperature,
             current_tds,
-			coins_count,
             banknotes_count,
             new_total,
 			date,
 			current_language,
-            sold_litres,
+            sold_litres_json,
             litres_price,
             g_sim800_signal_dbm,
             sum_totalcash,
@@ -535,19 +442,18 @@ void publish_task(void *pvParameter)
         // \"coins\":\"%d\",
         snprintf(json_data, needed + 1,
             "{\"imei\":\"%s\", \"humidity\":\"%.1f\", "
-            "\"temperature\":\"%.1f\", \"tds\":\"%.2f\", \"coins\":\"%d\","
+            "\"temperature\":\"%.1f\", \"tds\":\"%.2f\", "
             "\"banknotes\":\"%d\", \"total_cash\":\"%d\", \"filter\":\"%s\", \"language\":\"%s\", \"sold_litres\":\"%.2f\", "
             "\"litres_price\":\"%d\", \"signal_quality\":\"%d\",\"amount_money\":\"%d\", \"status_atm\":\"%s\"}",
             imei,
             current_humidity,
             current_temperature,
             current_tds,
-			coins_count,
             banknotes_count,
             new_total,
 			date,
 			current_language,
-            sold_litres,
+            sold_litres_json,
             litres_price,
             g_sim800_signal_dbm,
             sum_totalcash, 
@@ -844,6 +750,9 @@ void WIFI_task(void *pvParameters)
 {
     network_init_state_t state = STATE_START;
     network_init_state_t state_before_retry = STATE_START;
+    
+    ESP_LOGI(TAG, "FSM: Одноразовая инициализация сетевых компонентов...");
+    wifi_driver_init_and_handlers(); 
 
     while (true) {
         switch (state) {
@@ -865,6 +774,7 @@ void WIFI_task(void *pvParameters)
                 ESP_LOGI(TAG, "FSM: Попытка #%d получения IMEI...", retry_count + 1);
                 if (sim800l_get_imei_and_shutdown(imei, sizeof(imei))) {
                     ESP_LOGI(TAG, "FSM: IMEI успешно получен: %s", imei);
+                    check_registration();
                     retry_count = 0;
                     state = STATE_WIFI_CONNECT;
                 } else {
@@ -1022,8 +932,16 @@ void WIFI_task(void *pvParameters)
 
             case STATE_FAILURE: {
                 ESP_LOGE(TAG, "--- Сетевая инициализация провалена. Перезагрузка устройства через 10 секунд. ---");
-                vTaskDelay(pdMS_TO_TICKS(10000));
+                vTaskDelay(pdMS_TO_TICKS(300000));
                 state = STATE_START;
+                
+                
+                /*if(total_cash <= 0 || new_total <= 0){
+					esp_restart();
+				}
+				else{
+					state = STATE_START;
+				}*/
                 //esp_restart();
                 break;
 
@@ -1053,6 +971,7 @@ void WIFI_task(void *pvParameters)
             }
             default: {
                 ESP_LOGE(TAG, "FSM: Неизвестное состояние! Сброс.");
+                retry_count = 0;
                 state = STATE_START;
                 break;
             }
@@ -1105,7 +1024,7 @@ extern "C" void app_main()
     control_unit_init();
 
     //wifi_driver_init();
-    wifi_driver_init_and_handlers();
+    //wifi_driver_init_and_handlers();
 
     ESP_LOGI(TAG, "All systems initialized successfully");
     xTaskCreatePinnedToCore(WIFI_task, "WIFI_task", 15000, NULL, 10, NULL, 1);
@@ -1114,7 +1033,7 @@ extern "C" void app_main()
     xTaskCreate(&TDS_task, "TDS_task", 4096, NULL, 2, &tds_task_handle); 
     //xTaskCreatePinnedToCore(&SIM800L_task, "SIM800L_task", 20000, NULL, 7, &sim800l_task_handle, 1);
     //xTaskCreatePinnedToCore(publish_task, "pubNULLlish_task", 12000, NULL, 7, &publish_task_handle, 1);
-	xTaskCreate(bill_acceptor_task, "bill_acceptor_task", 4096, NULL, 9, NULL);
+	xTaskCreate(bill_acceptor_task, "bill_acceptor_task", 4096, NULL, 14, NULL);
 	//xTaskCreate(bill_acceptor_task, "bill_acceptor_task", 4096, NULL, 5, NULL);
 }
 
